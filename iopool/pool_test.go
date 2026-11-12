@@ -222,3 +222,41 @@ func TestConcurrentDiscard(t *testing.T) {
 	p.Discard(es[1])
 	p.Close()
 }
+
+func TestConcurrentGetPutDiscard(t *testing.T) {
+	p := NewPool[*entity](
+		func(context.Context) (*entity, error) {
+			return &entity{isOpen: true}, nil
+		},
+		WithSize(4),
+	)
+
+	var wg sync.WaitGroup
+
+	for i := range 8 {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			for j := range 100 {
+				e, err := p.Get(context.Background())
+
+				if !assert.NoError(t, err) {
+					return
+				}
+
+				if (i+j)%3 == 0 {
+					assert.NoError(t, p.Discard(e))
+				} else {
+					assert.NoError(t, p.Put(e))
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	assert.Equal(t, int64(0), p.Stats().InUse)
+	assert.NoError(t, p.Close())
+}

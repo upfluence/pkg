@@ -313,10 +313,11 @@ func (p *Pool[E]) Put(e E) error {
 	p.checkin[ew.n] = ew
 	delete(p.checkedout, ew.e)
 	delete(p.checkout, ew.n)
+	n := len(p.checkout)
 	p.mu.Unlock()
 
 	p.ep.Op(ew.n, policy.Set)
-	p.metrics.checkout.Update(int64(len(p.checkout)))
+	p.metrics.checkout.Update(int64(n))
 
 	return p.requeue(ew)
 }
@@ -333,10 +334,11 @@ func (p *Pool[E]) Discard(e E) error {
 
 	delete(p.checkedout, ew.e)
 	delete(p.checkout, ew.n)
+	n := len(p.checkout)
 	p.mu.Unlock()
 
 	p.ep.Op(ew.n, policy.Evict)
-	p.metrics.checkout.Update(int64(len(p.checkout)))
+	p.metrics.checkout.Update(int64(n))
 
 	err := e.Close()
 
@@ -373,7 +375,11 @@ func (p *Pool[E]) Shutdown(ctx context.Context) error {
 
 	errs := p.drainPoolChannel()
 
-	for len(p.checkedout) > 0 {
+	p.mu.Lock()
+	s := len(p.checkedout)
+	p.mu.Unlock()
+
+	for s > 0 {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -385,6 +391,10 @@ func (p *Pool[E]) Shutdown(ctx context.Context) error {
 				errs = append(errs, err)
 			}
 		}
+
+		p.mu.Lock()
+		s = len(p.checkedout)
+		p.mu.Unlock()
 	}
 
 	return errors.WrapErrors(errs)
