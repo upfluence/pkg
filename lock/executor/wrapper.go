@@ -109,7 +109,7 @@ func (tw *TaskWrapper) execute(ctx context.Context, span tracing.Span, t Task) (
 				kerr := le.KeepAlive(ctx, tw.deadline())
 
 				switch {
-				case kerr == nil || isContextError(err):
+				case kerr == nil || isContextError(kerr):
 				case errors.Is(kerr, lock.ErrLeaseNotFound):
 					if cctx.Err() == nil {
 						lost()
