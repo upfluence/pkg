@@ -154,3 +154,56 @@ func TestSingleflightStopOnClose(t *testing.T) {
 
 	assert.Equal(t, int32(0), atomic.LoadInt32(&ctr))
 }
+
+type ctxKey struct{}
+
+func TestSingleflightContextValues(t *testing.T) {
+	var sf Singleflight[any]
+
+	ok, v, err := sf.Do(
+		context.WithValue(context.Background(), ctxKey{}, "foo"),
+		func(ctx context.Context) (any, error) {
+			return ctx.Value(ctxKey{}), nil
+		},
+	)
+
+	assert.True(t, ok)
+	assert.Equal(t, "foo", v)
+	assert.NoError(t, err)
+	assert.NoError(t, sf.Close())
+}
+
+func TestSingleflightIgnoreCallerCancel(t *testing.T) {
+	var (
+		sf Singleflight[int32]
+
+		ctx, cancel = context.WithCancel(context.Background())
+		startedc    = make(chan struct{})
+		returnedc   = make(chan struct{})
+		resc        = make(chan error, 1)
+	)
+
+	go func() {
+		<-startedc
+		cancel()
+	}()
+
+	_, _, err := sf.Do(
+		ctx,
+		func(ctx context.Context) (int32, error) {
+			close(startedc)
+			<-returnedc
+
+			resc <- ctx.Err()
+
+			return 0, nil
+		},
+	)
+
+	assert.Equal(t, context.Canceled, err)
+
+	close(returnedc)
+
+	assert.NoError(t, <-resc)
+	assert.NoError(t, sf.Close())
+}

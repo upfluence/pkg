@@ -26,6 +26,12 @@ func (sf *Singleflight[T]) init() {
 	})
 }
 
+// Do calls fn, unless a call is already in flight, and waits for its result.
+// It reports whether this call executed fn.
+//
+// fn receives the values of the context of the call that executed it, e.g.
+// its span or its logger fields, but not its deadline nor its cancellation
+// as the result is shared with the other callers. It is canceled by Close.
 func (sf *Singleflight[T]) Do(ctx context.Context, fn func(context.Context) (T, error)) (bool, T, error) {
 	sf.init()
 
@@ -40,7 +46,14 @@ func (sf *Singleflight[T]) Do(ctx context.Context, fn func(context.Context) (T, 
 		sf.wg.Add(1)
 
 		go func() {
-			val, err := fn(sf.ctx)
+			fctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+			stop := context.AfterFunc(sf.ctx, cancel)
+
+			val, err := fn(fctx)
+
+			stop()
+			cancel()
+
 			res := result[T]{res: val, err: err}
 
 			sf.mu.Lock()
