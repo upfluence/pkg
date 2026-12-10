@@ -316,6 +316,31 @@ func TestWrapFetcherTracingShared(t *testing.T) {
 	require.Equal(t, [2]error{}, errs)
 	assert.Equal(t, [2]string{"bar", "bar"}, vs)
 
+	follower := testSpan(
+		spanFetch,
+		spanContext(2, 5),
+		spanContext(2, 4),
+		record.Bool("cache.hit", false),
+		record.Bool("cache.shared", true),
+	)
+
+	follower.Events = []record.Event{
+		{
+			Name: "singleflight.join",
+			Time: t0,
+			Attributes: []record.Attribute{
+				record.String(
+					"singleflight.leader.trace_id",
+					tracingtest.TraceID(1).String(),
+				),
+				record.String(
+					"singleflight.leader.span_id",
+					tracingtest.SpanID(2).String(),
+				),
+			},
+		},
+	}
+
 	assert.Equal(
 		t,
 		[]record.Span{
@@ -326,13 +351,7 @@ func TestWrapFetcherTracingShared(t *testing.T) {
 				record.Bool("cache.hit", false),
 				record.Bool("cache.shared", false),
 			),
-			testSpan(
-				spanFetch,
-				spanContext(2, 5),
-				spanContext(2, 4),
-				record.Bool("cache.hit", false),
-				record.Bool("cache.shared", true),
-			),
+			follower,
 			testSpan("follower", spanContext(2, 4), record.SpanContext{}),
 			testSpan("leader", spanContext(1, 1), record.SpanContext{}),
 			testSpan("next", spanContext(1, 3), spanContext(1, 2)),

@@ -2,12 +2,16 @@ package syncutil
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/upfluence/tracing"
+	"github.com/upfluence/tracing/record"
+	"github.com/upfluence/tracing/tracingtest"
 )
 
 func TestSingleflightDedup(t *testing.T) {
@@ -206,4 +210,150 @@ func TestSingleflightIgnoreCallerCancel(t *testing.T) {
 
 	assert.NoError(t, <-resc)
 	assert.NoError(t, sf.Close())
+}
+
+func TestSingleflightJoinTracing(t *testing.T) {
+	var (
+		t0 = time.Date(2026, time.December, 10, 12, 0, 0, 0, time.UTC)
+
+		testSpan = func(name string, trace, span uint64, events ...record.Event) record.Span {
+			return record.Span{
+				Name: name,
+				SpanContext: record.SpanContext{
+					TraceID:    tracingtest.TraceID(trace),
+					SpanID:     tracingtest.SpanID(span),
+					TraceFlags: record.FlagsSampled,
+				},
+				StartTime: t0,
+				EndTime:   t0,
+				Events:    events,
+			}
+		}
+	)
+
+	for _, tt := range []struct {
+		name string
+
+		haveLeaderSpan bool
+
+		wantSpans []record.Span
+	}{
+		{
+			name:           "leader with a span",
+			haveLeaderSpan: true,
+			wantSpans: []record.Span{
+				testSpan(
+					"follower",
+					2,
+					2,
+					record.Event{
+						Name: "singleflight.join",
+						Time: t0,
+						Attributes: []record.Attribute{
+							record.String(
+								"singleflight.leader.trace_id",
+								"00000000000000000000000000000001",
+							),
+							record.String(
+								"singleflight.leader.span_id",
+								"0000000000000001",
+							),
+						},
+					},
+				),
+				testSpan("leader", 1, 1),
+			},
+		},
+		{
+			name: "leader without a span",
+			wantSpans: []record.Span{
+				testSpan(
+					"follower",
+					1,
+					1,
+					record.Event{Name: "singleflight.join", Time: t0},
+				),
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				c      = tracingtest.NewCollector()
+				tracer = tracing.NewTracer(
+					tracing.WithCollector(c),
+					tracing.WithIDGenerator(tracingtest.NewIDGenerator()),
+					tracing.WithClock(tracingtest.NewClock(t0)),
+				)
+
+				sf Singleflight[int]
+				wg sync.WaitGroup
+
+				startedc = make(chan struct{})
+				releasec = make(chan struct{})
+
+				leaderCtx  = context.Background()
+				leaderSpan = tracing.NoopSpan
+
+				oks [2]bool
+			)
+
+			if tt.haveLeaderSpan {
+				leaderCtx, leaderSpan = tracer.Start(leaderCtx, "leader")
+			}
+
+			wg.Add(2)
+
+			go func() {
+				defer wg.Done()
+
+				oks[0], _, _ = sf.Do(
+					leaderCtx,
+					func(context.Context) (int, error) {
+						close(startedc)
+						<-releasec
+
+						return 1, nil
+					},
+				)
+			}()
+
+			<-startedc
+
+			followerCtx, followerSpan := tracer.Start(
+				context.Background(),
+				"follower",
+			)
+
+			go func() {
+				defer wg.Done()
+
+				oks[1], _, _ = sf.Do(
+					followerCtx,
+					func(context.Context) (int, error) { return 2, nil },
+				)
+			}()
+
+			for {
+				sf.mu.Lock()
+				n := len(sf.chs)
+				sf.mu.Unlock()
+
+				if n == 2 {
+					break
+				}
+
+				runtime.Gosched()
+			}
+
+			close(releasec)
+			wg.Wait()
+
+			followerSpan.End()
+			leaderSpan.End()
+
+			assert.Equal(t, [2]bool{true, false}, oks)
+			assert.Equal(t, tt.wantSpans, c.Spans())
+			assert.NoError(t, sf.Close())
+		})
+	}
 }
