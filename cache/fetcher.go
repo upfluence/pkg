@@ -23,22 +23,17 @@ const (
 )
 
 type fetcherOptions struct {
-	tracer    tracing.Tracer
-	rootSpans bool
+	tracingutil.Options
 }
 
 func newFetcherOptions(opts []FetcherOption) fetcherOptions {
-	var o = fetcherOptions{tracer: tracing.NoopTracer}
+	var o fetcherOptions
 
 	for _, opt := range opts {
 		opt(&o)
 	}
 
 	return o
-}
-
-func (o fetcherOptions) startSpan(ctx context.Context, name string) (context.Context, tracing.Span) {
-	return tracingutil.StartSpan(ctx, o.tracer, o.rootSpans, name)
 }
 
 // FetcherOption configures WrapFetcher and WrapMultiFetcher.
@@ -53,14 +48,14 @@ type FetcherOption func(*fetcherOptions)
 // The spans are only created when the context carries a parent span, see
 // WithTracingRootSpans.
 func WithTracer(t tracing.Tracer) FetcherOption {
-	return func(o *fetcherOptions) { o.tracer = t }
+	return func(o *fetcherOptions) { o.Tracer = t }
 }
 
 // WithTracingRootSpans makes the fetchers create spans even when the context
 // carries no parent span. By default those calls are not traced, so that
 // background work does not create a trace per fetch.
 func WithTracingRootSpans() FetcherOption {
-	return func(o *fetcherOptions) { o.rootSpans = true }
+	return func(o *fetcherOptions) { o.RootSpans = true }
 }
 
 type Fetcher[K, V any] interface {
@@ -79,7 +74,7 @@ func WrapFetcher[K comparable, V any](f Fetcher[K, V], c Cache[K, V], opts ...Fe
 }
 
 func (cf *fetcher[K, V]) Fetch(ctx context.Context, k K) (V, error) {
-	ctx, span := cf.opts.startSpan(ctx, spanFetch)
+	ctx, span := cf.opts.StartSpan(ctx, spanFetch)
 
 	v, err := cf.fetchCached(ctx, span, k)
 

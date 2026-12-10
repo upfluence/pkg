@@ -82,8 +82,7 @@ type Pool[E Entity] struct {
 	cnt     uint64
 	metrics metrics
 
-	tracer    tracing.Tracer
-	rootSpans bool
+	tracing tracingutil.Options
 }
 
 func NewPool[E Entity](f Factory[E], opts ...Option) *Pool[E] {
@@ -99,8 +98,7 @@ func NewPool[E Entity](f Factory[E], opts ...Option) *Pool[E] {
 		checkout:   make(map[uint64]*entityWrapper[E]),
 		checkin:    make(map[uint64]*entityWrapper[E]),
 		ep:         o.evictionPolicy(),
-		tracer:     o.tracer,
-		rootSpans:  o.rootSpans,
+		tracing:    o.Options,
 	}
 
 	p.metrics = newMetrics(o.scope())
@@ -205,7 +203,7 @@ func (p *Pool[E]) getNoWait(gi *getInfo) (E, error) {
 func (p *Pool[E]) Get(ctx context.Context) (E, error) {
 	var gi getInfo
 
-	ctx, span := tracingutil.StartSpan(ctx, p.tracer, p.rootSpans, spanGet)
+	ctx, span := p.tracing.StartSpan(ctx, spanGet)
 
 	if span.IsRecording() {
 		p.setStateAttributes(span)
@@ -326,7 +324,7 @@ func (p *Pool[E]) checkoutWrapper(ew *entityWrapper[E]) bool {
 }
 
 func (p *Pool[E]) dial(ctx context.Context) (*entityWrapper[E], error) {
-	ctx, span := tracingutil.StartSpan(ctx, p.tracer, p.rootSpans, spanOpen)
+	ctx, span := p.tracing.StartSpan(ctx, spanOpen)
 
 	e, err := p.open(ctx)
 

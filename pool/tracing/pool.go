@@ -17,13 +17,13 @@ import (
 const spanGet = "pool.get"
 
 type options struct {
-	attrs        []record.Attribute
+	tracingutil.Options
+
 	executorOpts []pool.ExecutorOption
-	rootSpans    bool
 }
 
-func newOptions(opts []Option) options {
-	var o options
+func newOptions(t tracing.Tracer, opts []Option) options {
+	var o = options{Options: tracingutil.Options{Tracer: t}}
 
 	for _, opt := range opts {
 		opt(&o)
@@ -37,7 +37,7 @@ type Option func(*options)
 
 // WithAttributes adds attributes to every span.
 func WithAttributes(attrs ...record.Attribute) Option {
-	return func(o *options) { o.attrs = append(o.attrs, attrs...) }
+	return func(o *options) { o.Attributes = append(o.Attributes, attrs...) }
 }
 
 // WithExecutorOptions sets the options of the pool.Executor wrapped by
@@ -52,15 +52,13 @@ func WithExecutorOptions(opts ...pool.ExecutorOption) Option {
 // carries no parent span. By default those calls are not traced, so that
 // background work does not create a single span trace per Get.
 func WithRootSpans() Option {
-	return func(o *options) { o.rootSpans = true }
+	return func(o *options) { o.RootSpans = true }
 }
 
 type tracedPool[T any] struct {
 	pool.Pool[T]
 
-	tracer    tracing.Tracer
-	rootSpans bool
-	spanOpts  []tracing.SpanOption
+	tracing tracingutil.Options
 }
 
 // WrapPool returns a pool creating a pool.get span around each Get. Put,
@@ -69,24 +67,11 @@ type tracedPool[T any] struct {
 // An iopool.Pool traces Get itself with iopool.WithTracer, with more
 // details, do not wrap it as well.
 func WrapPool[T any](p pool.Pool[T], t tracing.Tracer, opts ...Option) pool.Pool[T] {
-	o := newOptions(opts)
-
-	return &tracedPool[T]{
-		Pool:      p,
-		tracer:    t,
-		rootSpans: o.rootSpans,
-		spanOpts:  []tracing.SpanOption{tracing.WithAttributes(o.attrs...)},
-	}
+	return &tracedPool[T]{Pool: p, tracing: newOptions(t, opts).Options}
 }
 
 func (p *tracedPool[T]) Get(ctx context.Context) (T, error) {
-	ctx, span := tracingutil.StartSpan(
-		ctx,
-		p.tracer,
-		p.rootSpans,
-		spanGet,
-		p.spanOpts...,
-	)
+	ctx, span := p.tracing.StartSpan(ctx, spanGet)
 
 	v, err := p.Pool.Get(ctx)
 

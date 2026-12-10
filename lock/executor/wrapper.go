@@ -46,11 +46,7 @@ func (tw *TaskWrapper) Execute(ctx context.Context, t Task) error {
 		attrs = append(attrs, record.Stringer(attrName, s))
 	}
 
-	ctx, span := tw.tracer.Start(
-		ctx,
-		spanExecute,
-		tracing.WithAttributes(attrs...),
-	)
+	ctx, span := tw.tracing.StartSpan(ctx, spanExecute, attrs...)
 
 	acquired, err := tw.execute(ctx, span, t)
 

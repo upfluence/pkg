@@ -28,7 +28,7 @@ func WrapMultiFetcher[K comparable, V any](f MultiFetcher[K, V], c Cache[K, V], 
 }
 
 func (cf *multiFetcher[K, V]) Fetch(ctx context.Context, ks []K) (map[K]V, error) {
-	ctx, span := cf.opts.startSpan(ctx, spanMultiFetch)
+	ctx, span := cf.opts.StartSpan(ctx, spanMultiFetch)
 
 	res, err := cf.fetchCached(ctx, span, ks)
 

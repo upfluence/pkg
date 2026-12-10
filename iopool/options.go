@@ -8,6 +8,7 @@ import (
 
 	"github.com/upfluence/pkg/v2/cache/policy"
 	ptime "github.com/upfluence/pkg/v2/cache/policy/time"
+	"github.com/upfluence/pkg/v2/internal/tracingutil"
 )
 
 var defaultOptions = &options{
@@ -15,7 +16,6 @@ var defaultOptions = &options{
 	idleSize: 5,
 	sc:       stats.RootScope(stats.NewStaticCollector()),
 	scfn:     func(sc stats.Scope) stats.Scope { return sc },
-	tracer:   tracing.NoopTracer,
 }
 
 type options struct {
@@ -27,8 +27,7 @@ type options struct {
 	sc   stats.Scope
 	scfn func(stats.Scope) stats.Scope
 
-	tracer    tracing.Tracer
-	rootSpans bool
+	tracingutil.Options
 }
 
 func newOptions(opts ...Option) *options {
@@ -79,14 +78,14 @@ func WithStandardizedMetrics(n string) Option {
 // The spans are only created when the context carries a parent span, see
 // WithTracingRootSpans.
 func WithTracer(t tracing.Tracer) Option {
-	return func(o *options) { o.tracer = t }
+	return func(o *options) { o.Tracer = t }
 }
 
 // WithTracingRootSpans makes the pool create spans even when the context
 // carries no parent span. By default those calls are not traced, so that
 // background work does not create a trace per Get.
 func WithTracingRootSpans() Option {
-	return func(o *options) { o.rootSpans = true }
+	return func(o *options) { o.RootSpans = true }
 }
 
 func WithMaxIdle(s int) Option {

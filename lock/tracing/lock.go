@@ -29,8 +29,7 @@ const (
 )
 
 type options struct {
-	attrs     []record.Attribute
-	rootSpans bool
+	tracingutil.Options
 }
 
 // Option configures WrapLockManager.
@@ -38,35 +37,19 @@ type Option func(*options)
 
 // WithAttributes adds attributes to every span.
 func WithAttributes(attrs ...record.Attribute) Option {
-	return func(o *options) { o.attrs = append(o.attrs, attrs...) }
+	return func(o *options) { o.Attributes = append(o.Attributes, attrs...) }
 }
 
 // WithRootSpans makes the spans be created even when the context carries no
 // parent span. By default those calls are not traced, so that background
 // work does not create a single span trace per call.
 func WithRootSpans() Option {
-	return func(o *options) { o.rootSpans = true }
-}
-
-type tracer struct {
-	tracer tracing.Tracer
-	opts   options
-}
-
-func (t *tracer) start(ctx context.Context, name string, attrs ...record.Attribute) (context.Context, tracing.Span) {
-	return tracingutil.StartSpan(
-		ctx,
-		t.tracer,
-		t.opts.rootSpans,
-		name,
-		tracing.WithAttributes(t.opts.attrs...),
-		tracing.WithAttributes(attrs...),
-	)
+	return func(o *options) { o.RootSpans = true }
 }
 
 type lockManager struct {
-	lm lock.LockManager
-	t  *tracer
+	lm      lock.LockManager
+	tracing *tracingutil.Options
 }
 
 // WrapLockManager returns a lock manager whose locks create a lock.acquire
@@ -76,30 +59,30 @@ type lockManager struct {
 // A NoWait Acquire failing with lock.ErrAlreadyAcquired is an expected
 // outcome: the span is not flagged as an error, lock.acquired is false.
 func WrapLockManager(lm lock.LockManager, t tracing.Tracer, opts ...Option) lock.LockManager {
-	var o options
+	var o = options{Options: tracingutil.Options{Tracer: t}}
 
 	for _, opt := range opts {
 		opt(&o)
 	}
 
-	return &lockManager{lm: lm, t: &tracer{tracer: t, opts: o}}
+	return &lockManager{lm: lm, tracing: &o.Options}
 }
 
 func (lm *lockManager) Lock(n string) lock.Lock {
-	return &tracedLock{Lock: lm.lm.Lock(n), name: n, t: lm.t}
+	return &tracedLock{Lock: lm.lm.Lock(n), name: n, tracing: lm.tracing}
 }
 
 type tracedLock struct {
 	lock.Lock
 
-	name string
-	t    *tracer
+	name    string
+	tracing *tracingutil.Options
 }
 
 func (l *tracedLock) String() string { return l.name }
 
 func (l *tracedLock) Acquire(ctx context.Context, opts lock.AcquireOptions) (lock.Lease, error) {
-	ctx, span := l.t.start(
+	ctx, span := l.tracing.StartSpan(
 		ctx,
 		spanAcquire,
 		record.String(attrName, l.name),
@@ -123,18 +106,18 @@ func (l *tracedLock) Acquire(ctx context.Context, opts lock.AcquireOptions) (loc
 		return nil, err //nolint:wrapcheck
 	}
 
-	return &lease{Lease: le, name: l.name, t: l.t}, nil
+	return &lease{Lease: le, name: l.name, tracing: l.tracing}, nil
 }
 
 type lease struct {
 	lock.Lease
 
-	name string
-	t    *tracer
+	name    string
+	tracing *tracingutil.Options
 }
 
 func (l *lease) Release(ctx context.Context) error {
-	ctx, span := l.t.start(ctx, spanRelease, record.String(attrName, l.name))
+	ctx, span := l.tracing.StartSpan(ctx, spanRelease, record.String(attrName, l.name))
 
 	err := l.Lease.Release(ctx)
 
@@ -144,7 +127,7 @@ func (l *lease) Release(ctx context.Context) error {
 }
 
 func (l *lease) KeepAlive(ctx context.Context, deadline time.Time) error {
-	ctx, span := l.t.start(ctx, spanKeepAlive, record.String(attrName, l.name))
+	ctx, span := l.tracing.StartSpan(ctx, spanKeepAlive, record.String(attrName, l.name))
 
 	err := l.Lease.KeepAlive(ctx, deadline)
 
