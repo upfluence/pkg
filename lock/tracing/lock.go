@@ -13,6 +13,7 @@ import (
 	"github.com/upfluence/tracing"
 	"github.com/upfluence/tracing/record"
 
+	"github.com/upfluence/pkg/v2/internal/tracingutil"
 	"github.com/upfluence/pkg/v2/lock"
 )
 
@@ -53,25 +54,14 @@ type tracer struct {
 }
 
 func (t *tracer) start(ctx context.Context, name string, attrs ...record.Attribute) (context.Context, tracing.Span) {
-	if !t.opts.rootSpans && !tracing.SpanContextFromContext(ctx).IsValid() {
-		return ctx, tracing.NoopSpan
-	}
-
-	return t.tracer.Start(
+	return tracingutil.StartSpan(
 		ctx,
+		t.tracer,
+		t.opts.rootSpans,
 		name,
 		tracing.WithAttributes(t.opts.attrs...),
 		tracing.WithAttributes(attrs...),
 	)
-}
-
-func endSpan(span tracing.Span, err error) {
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(record.StatusError, err.Error())
-	}
-
-	span.End()
 }
 
 type lockManager struct {
@@ -121,13 +111,13 @@ func (l *tracedLock) Acquire(ctx context.Context, opts lock.AcquireOptions) (loc
 
 	span.SetAttributes(record.Bool(attrAcquired, err == nil))
 
-	if opts.NoWait && errors.Is(err, lock.ErrAlreadyAcquired) {
-		span.End()
+	spanErr := err
 
-		return nil, err //nolint:wrapcheck
+	if opts.NoWait && errors.Is(err, lock.ErrAlreadyAcquired) {
+		spanErr = nil
 	}
 
-	endSpan(span, err)
+	tracingutil.EndSpan(span, spanErr)
 
 	if err != nil {
 		return nil, err //nolint:wrapcheck
@@ -148,7 +138,7 @@ func (l *lease) Release(ctx context.Context) error {
 
 	err := l.Lease.Release(ctx)
 
-	endSpan(span, err)
+	tracingutil.EndSpan(span, err)
 
 	return err //nolint:wrapcheck
 }
@@ -158,7 +148,7 @@ func (l *lease) KeepAlive(ctx context.Context, deadline time.Time) error {
 
 	err := l.Lease.KeepAlive(ctx, deadline)
 
-	endSpan(span, err)
+	tracingutil.EndSpan(span, err)
 
 	return err //nolint:wrapcheck
 }

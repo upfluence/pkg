@@ -13,6 +13,7 @@ import (
 
 	"github.com/upfluence/pkg/v2/cache/policy"
 	"github.com/upfluence/pkg/v2/closer"
+	"github.com/upfluence/pkg/v2/internal/tracingutil"
 )
 
 var (
@@ -166,14 +167,6 @@ func (p *Pool[E]) markOut(ew *entityWrapper[E]) {
 	p.mu.Unlock()
 }
 
-func (p *Pool[E]) startSpan(ctx context.Context, name string) (context.Context, tracing.Span) {
-	if !p.rootSpans && !tracing.SpanContextFromContext(ctx).IsValid() {
-		return ctx, tracing.NoopSpan
-	}
-
-	return p.tracer.Start(ctx, name)
-}
-
 func (p *Pool[E]) setStateAttributes(span tracing.Span) {
 	p.mu.Lock()
 	checkedOut := len(p.checkout)
@@ -184,15 +177,6 @@ func (p *Pool[E]) setStateAttributes(span tracing.Span) {
 		record.Int(attrIdle, len(p.poolc)),
 		record.Int(attrCheckedOut, checkedOut),
 	)
-}
-
-func endSpan(span tracing.Span, err error) {
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(record.StatusError, err.Error())
-	}
-
-	span.End()
 }
 
 func (p *Pool[E]) getNoWait(gi *getInfo) (E, error) {
@@ -221,7 +205,7 @@ func (p *Pool[E]) getNoWait(gi *getInfo) (E, error) {
 func (p *Pool[E]) Get(ctx context.Context) (E, error) {
 	var gi getInfo
 
-	ctx, span := p.startSpan(ctx, spanGet)
+	ctx, span := tracingutil.StartSpan(ctx, p.tracer, p.rootSpans, spanGet)
 
 	if span.IsRecording() {
 		p.setStateAttributes(span)
@@ -237,7 +221,7 @@ func (p *Pool[E]) Get(ctx context.Context) (E, error) {
 		}
 	}
 
-	endSpan(span, err)
+	tracingutil.EndSpan(span, err)
 
 	return e, err
 }
@@ -342,11 +326,11 @@ func (p *Pool[E]) checkoutWrapper(ew *entityWrapper[E]) bool {
 }
 
 func (p *Pool[E]) dial(ctx context.Context) (*entityWrapper[E], error) {
-	ctx, span := p.startSpan(ctx, spanOpen)
+	ctx, span := tracingutil.StartSpan(ctx, p.tracer, p.rootSpans, spanOpen)
 
 	e, err := p.open(ctx)
 
-	endSpan(span, err)
+	tracingutil.EndSpan(span, err)
 
 	if err != nil {
 		return nil, err

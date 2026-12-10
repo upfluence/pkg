@@ -10,6 +10,7 @@ import (
 	"github.com/upfluence/tracing"
 	"github.com/upfluence/tracing/record"
 
+	"github.com/upfluence/pkg/v2/internal/tracingutil"
 	"github.com/upfluence/pkg/v2/pool"
 )
 
@@ -54,20 +55,12 @@ func WithRootSpans() Option {
 	return func(o *options) { o.rootSpans = true }
 }
 
-func endSpan(span tracing.Span, err error) {
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(record.StatusError, err.Error())
-	}
-
-	span.End()
-}
-
 type tracedPool[T any] struct {
 	pool.Pool[T]
 
-	tracer tracing.Tracer
-	opts   options
+	tracer    tracing.Tracer
+	rootSpans bool
+	spanOpts  []tracing.SpanOption
 }
 
 // WrapPool returns a pool creating a pool.get span around each Get. Put,
@@ -76,23 +69,28 @@ type tracedPool[T any] struct {
 // An iopool.Pool traces Get itself with iopool.WithTracer, with more
 // details, do not wrap it as well.
 func WrapPool[T any](p pool.Pool[T], t tracing.Tracer, opts ...Option) pool.Pool[T] {
-	return &tracedPool[T]{Pool: p, tracer: t, opts: newOptions(opts)}
+	o := newOptions(opts)
+
+	return &tracedPool[T]{
+		Pool:      p,
+		tracer:    t,
+		rootSpans: o.rootSpans,
+		spanOpts:  []tracing.SpanOption{tracing.WithAttributes(o.attrs...)},
+	}
 }
 
 func (p *tracedPool[T]) Get(ctx context.Context) (T, error) {
-	if !p.opts.rootSpans && !tracing.SpanContextFromContext(ctx).IsValid() {
-		return p.Pool.Get(ctx) //nolint:wrapcheck
-	}
-
-	ctx, span := p.tracer.Start(
+	ctx, span := tracingutil.StartSpan(
 		ctx,
+		p.tracer,
+		p.rootSpans,
 		spanGet,
-		tracing.WithAttributes(p.opts.attrs...),
+		p.spanOpts...,
 	)
 
 	v, err := p.Pool.Get(ctx)
 
-	endSpan(span, err)
+	tracingutil.EndSpan(span, err)
 
 	return v, err //nolint:wrapcheck
 }

@@ -6,6 +6,7 @@ import (
 	"github.com/upfluence/tracing"
 	"github.com/upfluence/tracing/record"
 
+	"github.com/upfluence/pkg/v2/internal/tracingutil"
 	"github.com/upfluence/pkg/v2/pool"
 )
 
@@ -56,7 +57,7 @@ func (e *Executor[T]) Execute(ctx context.Context, fn func(context.Context, T) e
 	err := pool.Execute(ctx, &dp, fn, e.opts.executorOpts...)
 
 	span.SetAttributes(record.Bool(attrDiscarded, dp.discarded))
-	endSpan(span, err)
+	tracingutil.EndSpan(span, err)
 
 	return err //nolint:wrapcheck
 }

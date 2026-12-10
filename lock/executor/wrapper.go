@@ -9,6 +9,7 @@ import (
 	"github.com/upfluence/tracing"
 	"github.com/upfluence/tracing/record"
 
+	"github.com/upfluence/pkg/v2/internal/tracingutil"
 	"github.com/upfluence/pkg/v2/lock"
 	"github.com/upfluence/pkg/v2/log"
 )
@@ -55,14 +56,13 @@ func (tw *TaskWrapper) Execute(ctx context.Context, t Task) error {
 
 	span.SetAttributes(record.Bool(attrAcquired, acquired))
 
-	skipped := !acquired && tw.noWait && errors.Is(err, lock.ErrAlreadyAcquired)
+	spanErr := err
 
-	if err != nil && !skipped {
-		span.RecordError(err)
-		span.SetStatus(record.StatusError, err.Error())
+	if !acquired && tw.noWait && errors.Is(err, lock.ErrAlreadyAcquired) {
+		spanErr = nil
 	}
 
-	span.End()
+	tracingutil.EndSpan(span, spanErr)
 
 	return err
 }
