@@ -2,6 +2,7 @@ package lock
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/upfluence/errors"
@@ -19,6 +20,17 @@ const (
 	Write OpType = iota
 	Read
 )
+
+func (o OpType) String() string {
+	switch o {
+	case Write:
+		return "write"
+	case Read:
+		return "read"
+	}
+
+	return "OpType(" + strconv.Itoa(int(o)) + ")"
+}
 
 type AcquireOptions struct {
 	NoWait   bool
