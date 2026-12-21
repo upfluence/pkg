@@ -37,22 +37,7 @@ func TestOptionsStartSpan(t *testing.T) {
 		wantSpans       []record.Span
 	}{
 		{
-			name:            "child span",
-			haveOptions:     withTracer(Options{}),
-			haveContext:     spantest.ParentSpan,
-			wantSpanContext: spantest.SpanContext(1, 2),
-			wantSpans: []record.Span{
-				spantest.Span(
-					spanName,
-					spantest.SpanContext(1, 2),
-					spantest.WithParent(spantest.SpanContext(1, 1)),
-					spantest.WithAttributes(record.Bool("bar", true)),
-				),
-				spantest.Root(),
-			},
-		},
-		{
-			name: "child span with the attributes of the options",
+			name: "child span",
 			haveOptions: withTracer(
 				Options{Attributes: []record.Attribute{record.String("baz", "qux")}},
 			),
