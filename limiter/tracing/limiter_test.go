@@ -3,26 +3,13 @@ package tracing
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"github.com/upfluence/tracing"
+	"github.com/upfluence/errors/errtest"
 	"github.com/upfluence/tracing/record"
-	"github.com/upfluence/tracing/tracingtest"
 
+	"github.com/upfluence/pkg/v2/internal/tracingutil/spantest"
 	"github.com/upfluence/pkg/v2/limiter"
-)
-
-var (
-	t0 = time.Date(2026, time.December, 10, 12, 0, 0, 0, time.UTC)
-
-	root = record.Span{
-		Name:        "root",
-		SpanContext: spanContext(1),
-		StartTime:   t0,
-		EndTime:     t0,
-	}
 )
 
 type fakeLimiter struct {
@@ -46,175 +33,157 @@ func (fl *fakeLimiter) Reserve(context.Context, limiter.AllowOptions) (limiter.D
 	return func() {}, func() { fl.cancels++ }, nil
 }
 
-func newTracer() (tracing.Tracer, *tracingtest.Collector) {
-	c := tracingtest.NewCollector()
-
-	return tracing.NewTracer(
-		tracing.WithCollector(c),
-		tracing.WithIDGenerator(tracingtest.NewIDGenerator()),
-		tracing.WithClock(tracingtest.NewClock(t0)),
-	), c
-}
-
-func spanContext(span uint64) record.SpanContext {
-	return record.SpanContext{
-		TraceID:    tracingtest.TraceID(1),
-		SpanID:     tracingtest.SpanID(span),
-		TraceFlags: record.FlagsSampled,
-	}
-}
-
-func limiterSpan(name string, sc, parent record.SpanContext, attrs ...record.Attribute) record.Span {
-	return record.Span{
-		Name:        name,
-		SpanContext: sc,
-		Parent:      parent,
-		StartTime:   t0,
-		EndTime:     t0,
-		Attributes:  attrs,
-	}
-}
-
-func spanAttributes(n int, noWait, allowed bool) []record.Attribute {
-	return []record.Attribute{
-		record.Int("limiter.n", n),
-		record.Bool("limiter.no_wait", noWait),
-		record.Bool("limiter.allowed", allowed),
-	}
-}
-
-func canceledSpan(s record.Span) record.Span {
-	s.Events = []record.Event{
-		{
-			Name: "exception",
-			Time: t0,
-			Attributes: []record.Attribute{
-				record.String("exception.message", "context canceled"),
-				record.String("exception.type", "*errors.errorString"),
+func limiterSpan(name string, noWait, allowed bool, opts ...spantest.SpanOption) record.Span {
+	return spantest.Span(
+		name,
+		spantest.SpanContext(1, 2),
+		append(
+			[]spantest.SpanOption{
+				spantest.WithParent(spantest.SpanContext(1, 1)),
+				spantest.WithAttributes(
+					record.Int("limiter.n", 1),
+					record.Bool("limiter.no_wait", noWait),
+					record.Bool("limiter.allowed", allowed),
+				),
 			},
-		},
-	}
-	s.Status = record.Status{
-		Code:        record.StatusError,
-		Description: "context canceled",
-	}
-
-	return s
+			opts...,
+		)...,
+	)
 }
+
+func cancelReservation(cancel limiter.CancelFunc) { cancel() }
+
+func keepReservation(limiter.CancelFunc) {}
 
 func TestWrapLimiter(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 
 		haveOpts     []Option
+		haveContext  spantest.ContextFunc
 		haveAllow    limiter.AllowOptions
-		haveErr      error
-		haveNoParent bool
+		haveAllowErr error
 
+		wantDone  bool
+		assertErr errtest.ErrorAssertion
 		wantSpans []record.Span
 	}{
 		{
-			name:      "allowed",
-			haveAllow: limiter.AllowOptions{N: 2},
+			name:        "allowed",
+			haveContext: spantest.ParentSpan,
+			haveAllow:   limiter.AllowOptions{N: 2},
+			wantDone:    true,
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				limiterSpan(
+				spantest.Span(
 					spanAllow,
-					spanContext(2),
-					spanContext(1),
-					spanAttributes(2, false, true)...,
-				),
-				root,
-			},
-		},
-		{
-			name:      "allowed with attributes",
-			haveOpts:  []Option{WithAttributes(record.String("limiter.name", "foo"))},
-			haveAllow: limiter.AllowOptions{N: 1},
-			wantSpans: []record.Span{
-				limiterSpan(
-					spanAllow,
-					spanContext(2),
-					spanContext(1),
-					append(
-						[]record.Attribute{record.String("limiter.name", "foo")},
-						spanAttributes(1, false, true)...,
-					)...,
-				),
-				root,
-			},
-		},
-		{
-			name:      "limited",
-			haveAllow: limiter.AllowOptions{N: 1, NoWait: true},
-			haveErr:   limiter.ErrLimited,
-			wantSpans: []record.Span{
-				limiterSpan(
-					spanAllow,
-					spanContext(2),
-					spanContext(1),
-					spanAttributes(1, true, false)...,
-				),
-				root,
-			},
-		},
-		{
-			name:      "context canceled while waiting",
-			haveAllow: limiter.AllowOptions{N: 1},
-			haveErr:   context.Canceled,
-			wantSpans: []record.Span{
-				canceledSpan(
-					limiterSpan(
-						spanAllow,
-						spanContext(2),
-						spanContext(1),
-						spanAttributes(1, false, false)...,
+					spantest.SpanContext(1, 2),
+					spantest.WithParent(spantest.SpanContext(1, 1)),
+					spantest.WithAttributes(
+						record.Int("limiter.n", 2),
+						record.Bool("limiter.no_wait", false),
+						record.Bool("limiter.allowed", true),
 					),
 				),
-				root,
+				spantest.Root(),
 			},
 		},
 		{
-			name:         "no parent span",
-			haveAllow:    limiter.AllowOptions{N: 1},
-			haveNoParent: true,
+			name: "allowed with attributes",
+			haveOpts: []Option{
+				WithAttributes(record.String("limiter.name", "foo")),
+			},
+			haveContext: spantest.ParentSpan,
+			haveAllow:   limiter.AllowOptions{N: 1},
+			wantDone:    true,
+			assertErr:   errtest.NoError(),
+			wantSpans: []record.Span{
+				spantest.Span(
+					spanAllow,
+					spantest.SpanContext(1, 2),
+					spantest.WithParent(spantest.SpanContext(1, 1)),
+					spantest.WithAttributes(
+						record.String("limiter.name", "foo"),
+						record.Int("limiter.n", 1),
+						record.Bool("limiter.no_wait", false),
+						record.Bool("limiter.allowed", true),
+					),
+				),
+				spantest.Root(),
+			},
 		},
 		{
-			name:         "no parent span with root spans",
-			haveOpts:     []Option{WithRootSpans()},
+			name:         "limited",
+			haveContext:  spantest.ParentSpan,
+			haveAllow:    limiter.AllowOptions{N: 1, NoWait: true},
+			haveAllowErr: limiter.ErrLimited,
+			assertErr:    errtest.ErrorEqual(limiter.ErrLimited),
+			wantSpans: []record.Span{
+				limiterSpan(spanAllow, true, false),
+				spantest.Root(),
+			},
+		},
+		{
+			name:         "context canceled while waiting",
+			haveContext:  spantest.ParentSpan,
 			haveAllow:    limiter.AllowOptions{N: 1},
-			haveNoParent: true,
+			haveAllowErr: context.Canceled,
+			assertErr:    errtest.ErrorEqual(context.Canceled),
 			wantSpans: []record.Span{
 				limiterSpan(
 					spanAllow,
-					spanContext(1),
-					record.SpanContext{},
-					spanAttributes(1, false, true)...,
+					false,
+					false,
+					spantest.WithError(context.Canceled),
+				),
+				spantest.Root(),
+			},
+		},
+		{
+			name:        "no parent span",
+			haveContext: spantest.NoParentSpan,
+			haveAllow:   limiter.AllowOptions{N: 1},
+			wantDone:    true,
+			assertErr:   errtest.NoError(),
+		},
+		{
+			name:        "no parent span with root spans",
+			haveOpts:    []Option{WithRootSpans()},
+			haveContext: spantest.NoParentSpan,
+			haveAllow:   limiter.AllowOptions{N: 1},
+			wantDone:    true,
+			assertErr:   errtest.NoError(),
+			wantSpans: []record.Span{
+				spantest.Span(
+					spanAllow,
+					spantest.SpanContext(1, 1),
+					spantest.WithAttributes(
+						record.Int("limiter.n", 1),
+						record.Bool("limiter.no_wait", false),
+						record.Bool("limiter.allowed", true),
+					),
 				),
 			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var (
-				tracer, c = newTracer()
-				ctx       = context.Background()
-				span      = tracing.NoopSpan
+				r         = spantest.NewRecorder()
+				ctx, span = tt.haveContext(r.Tracer)
 				l         = WrapLimiter(
-					&fakeLimiter{err: tt.haveErr},
-					tracer,
+					&fakeLimiter{err: tt.haveAllowErr},
+					r.Tracer,
 					tt.haveOpts...,
 				)
 			)
 
-			if !tt.haveNoParent {
-				ctx, span = tracer.Start(ctx, "root")
-			}
-
-			_, err := l.Allow(ctx, tt.haveAllow)
+			done, err := l.Allow(ctx, tt.haveAllow)
 
 			span.End()
 
-			require.ErrorIs(t, err, tt.haveErr)
-			assert.Equal(t, tt.wantSpans, c.Spans())
+			tt.assertErr.Assert(t, err)
+			assert.Equal(t, tt.wantDone, done != nil)
+			assert.Equal(t, tt.wantSpans, r.Spans())
 		})
 	}
 }
@@ -223,103 +192,92 @@ func TestWrapReserver(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 
-		haveErr    error
-		haveCancel bool
+		haveOpts       []Option
+		haveReserveErr error
+		haveCancel     func(limiter.CancelFunc)
 
+		wantDone    bool
 		wantCancels int
+		assertErr   errtest.ErrorAssertion
 		wantSpans   []record.Span
 	}{
 		{
-			name: "reserved",
+			name:       "reserved",
+			haveCancel: keepReservation,
+			wantDone:   true,
+			assertErr:  errtest.NoError(),
 			wantSpans: []record.Span{
-				limiterSpan(
-					spanReserve,
-					spanContext(2),
-					spanContext(1),
-					spanAttributes(1, false, true)...,
-				),
-				root,
+				limiterSpan(spanReserve, false, true),
+				spantest.Root(),
 			},
 		},
 		{
-			name:        "reservation canceled",
-			haveCancel:  true,
+			name: "reservation canceled",
+			haveOpts: []Option{
+				WithAttributes(record.String("limiter.name", "foo")),
+			},
+			haveCancel:  cancelReservation,
+			wantDone:    true,
 			wantCancels: 1,
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				limiterSpan(
+				spantest.Span(
 					spanReserve,
-					spanContext(2),
-					spanContext(1),
-					append(
-						[]record.Attribute{record.String("limiter.name", "foo")},
-						spanAttributes(1, false, true)...,
-					)...,
-				),
-				{
-					Name:        "root",
-					SpanContext: spanContext(1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Events: []record.Event{
-						{
-							Name: "limiter.cancel",
-							Time: t0,
-							Attributes: []record.Attribute{
-								record.String("limiter.name", "foo"),
-								record.Int("limiter.n", 1),
-							},
-						},
-					},
-				},
-			},
-		},
-		{
-			name:    "context canceled while waiting",
-			haveErr: context.Canceled,
-			wantSpans: []record.Span{
-				canceledSpan(
-					limiterSpan(
-						spanReserve,
-						spanContext(2),
-						spanContext(1),
-						spanAttributes(1, false, false)...,
+					spantest.SpanContext(1, 2),
+					spantest.WithParent(spantest.SpanContext(1, 1)),
+					spantest.WithAttributes(
+						record.String("limiter.name", "foo"),
+						record.Int("limiter.n", 1),
+						record.Bool("limiter.no_wait", false),
+						record.Bool("limiter.allowed", true),
 					),
 				),
-				root,
+				spantest.Root(
+					spantest.WithEvents(
+						spantest.Event(
+							"limiter.cancel",
+							record.String("limiter.name", "foo"),
+							record.Int("limiter.n", 1),
+						),
+					),
+				),
+			},
+		},
+		{
+			name:           "context canceled while waiting",
+			haveReserveErr: context.Canceled,
+			haveCancel:     keepReservation,
+			assertErr:      errtest.ErrorEqual(context.Canceled),
+			wantSpans: []record.Span{
+				limiterSpan(
+					spanReserve,
+					false,
+					false,
+					spantest.WithError(context.Canceled),
+				),
+				spantest.Root(),
 			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var (
-				tracer, c = newTracer()
-				fl        = fakeLimiter{err: tt.haveErr}
-				opts      []Option
+				r         = spantest.NewRecorder()
+				fl        = fakeLimiter{err: tt.haveReserveErr}
+				ctx, span = spantest.ParentSpan(r.Tracer)
 			)
 
-			if tt.haveCancel {
-				opts = append(
-					opts,
-					WithAttributes(record.String("limiter.name", "foo")),
-				)
-			}
-
-			ctx, span := tracer.Start(context.Background(), "root")
-
-			_, cancel, err := WrapReserver(&fl, tracer, opts...).Reserve(
+			done, cancel, err := WrapReserver(&fl, r.Tracer, tt.haveOpts...).Reserve(
 				ctx,
 				limiter.AllowOptions{N: 1},
 			)
 
-			require.ErrorIs(t, err, tt.haveErr)
-
-			if tt.haveCancel {
-				cancel()
-			}
-
+			tt.haveCancel(cancel)
 			span.End()
 
+			tt.assertErr.Assert(t, err)
+			assert.Equal(t, tt.wantDone, done != nil)
 			assert.Equal(t, tt.wantCancels, fl.cancels)
-			assert.Equal(t, tt.wantSpans, c.Spans())
+			assert.Equal(t, tt.wantSpans, r.Spans())
 		})
 	}
 }
