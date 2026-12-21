@@ -2,16 +2,15 @@ package syncutil
 
 import (
 	"context"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/upfluence/tracing"
 	"github.com/upfluence/tracing/record"
-	"github.com/upfluence/tracing/tracingtest"
+
+	"github.com/upfluence/pkg/v2/internal/tracingutil/spantest"
 )
 
 func TestSingleflightDedup(t *testing.T) {
@@ -213,43 +212,23 @@ func TestSingleflightIgnoreCallerCancel(t *testing.T) {
 }
 
 func TestSingleflightJoinTracing(t *testing.T) {
-	var (
-		t0 = time.Date(2026, time.December, 10, 12, 0, 0, 0, time.UTC)
-
-		testSpan = func(name string, trace, span uint64, events ...record.Event) record.Span {
-			return record.Span{
-				Name: name,
-				SpanContext: record.SpanContext{
-					TraceID:    tracingtest.TraceID(trace),
-					SpanID:     tracingtest.SpanID(span),
-					TraceFlags: record.FlagsSampled,
-				},
-				StartTime: t0,
-				EndTime:   t0,
-				Events:    events,
-			}
-		}
-	)
-
 	for _, tt := range []struct {
 		name string
 
-		haveLeaderSpan bool
+		haveLeaderContext spantest.ContextFunc
 
 		wantSpans []record.Span
 	}{
 		{
-			name:           "leader with a span",
-			haveLeaderSpan: true,
+			name:              "leader with a span",
+			haveLeaderContext: spantest.StartSpan("leader"),
 			wantSpans: []record.Span{
-				testSpan(
+				spantest.Span(
 					"follower",
-					2,
-					2,
-					record.Event{
-						Name: "singleflight.join",
-						Time: t0,
-						Attributes: []record.Attribute{
+					spantest.SpanContext(2, 2),
+					spantest.WithEvents(
+						spantest.Event(
+							"singleflight.join",
 							record.String(
 								"singleflight.leader.trace_id",
 								"00000000000000000000000000000001",
@@ -258,32 +237,28 @@ func TestSingleflightJoinTracing(t *testing.T) {
 								"singleflight.leader.span_id",
 								"0000000000000001",
 							),
-						},
-					},
+						),
+					),
 				),
-				testSpan("leader", 1, 1),
+				spantest.Span("leader", spantest.SpanContext(1, 1)),
 			},
 		},
 		{
-			name: "leader without a span",
+			name:              "leader without a span",
+			haveLeaderContext: spantest.NoParentSpan,
 			wantSpans: []record.Span{
-				testSpan(
+				spantest.Span(
 					"follower",
-					1,
-					1,
-					record.Event{Name: "singleflight.join", Time: t0},
+					spantest.SpanContext(1, 1),
+					spantest.WithEvents(spantest.Event("singleflight.join")),
 				),
 			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var (
-				c      = tracingtest.NewCollector()
-				tracer = tracing.NewTracer(
-					tracing.WithCollector(c),
-					tracing.WithIDGenerator(tracingtest.NewIDGenerator()),
-					tracing.WithClock(tracingtest.NewClock(t0)),
-				)
+				r           = spantest.NewRecorder()
+				tr, joinedc = spantest.NotifyEvent(r.Tracer, "singleflight.join")
 
 				sf Singleflight[int]
 				wg sync.WaitGroup
@@ -291,15 +266,12 @@ func TestSingleflightJoinTracing(t *testing.T) {
 				startedc = make(chan struct{})
 				releasec = make(chan struct{})
 
-				leaderCtx  = context.Background()
-				leaderSpan = tracing.NoopSpan
+				leaderCtx, leaderSpan = tt.haveLeaderContext(r.Tracer)
 
 				oks [2]bool
 			)
 
-			if tt.haveLeaderSpan {
-				leaderCtx, leaderSpan = tracer.Start(leaderCtx, "leader")
-			}
+			t.Cleanup(func() { assert.NoError(t, sf.Close()) })
 
 			wg.Add(2)
 
@@ -319,10 +291,7 @@ func TestSingleflightJoinTracing(t *testing.T) {
 
 			<-startedc
 
-			followerCtx, followerSpan := tracer.Start(
-				context.Background(),
-				"follower",
-			)
+			followerCtx, followerSpan := spantest.StartSpan("follower")(tr)
 
 			go func() {
 				defer wg.Done()
@@ -333,18 +302,7 @@ func TestSingleflightJoinTracing(t *testing.T) {
 				)
 			}()
 
-			for {
-				sf.mu.Lock()
-				n := len(sf.chs)
-				sf.mu.Unlock()
-
-				if n == 2 {
-					break
-				}
-
-				runtime.Gosched()
-			}
-
+			<-joinedc
 			close(releasec)
 			wg.Wait()
 
@@ -352,8 +310,7 @@ func TestSingleflightJoinTracing(t *testing.T) {
 			leaderSpan.End()
 
 			assert.Equal(t, [2]bool{true, false}, oks)
-			assert.Equal(t, tt.wantSpans, c.Spans())
-			assert.NoError(t, sf.Close())
+			assert.Equal(t, tt.wantSpans, r.Spans())
 		})
 	}
 }
