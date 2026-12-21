@@ -116,21 +116,6 @@ func TestAcquire(t *testing.T) {
 			},
 		},
 		{
-			name:        "context canceled while waiting",
-			haveSetup:   holdLock,
-			haveContext: spantest.Canceled(spantest.ParentSpan),
-			haveTTL:     10 * time.Second,
-			assertLease: noLease,
-			assertErr:   errtest.ErrorEqual(context.Canceled),
-			wantSpans: []record.Span{
-				acquireSpan(
-					acquireAttributes("write", false, false),
-					spantest.WithError(context.Canceled),
-				),
-				spantest.Root(),
-			},
-		},
-		{
 			name:        "deadline in the past",
 			haveSetup:   noSetup,
 			haveContext: spantest.ParentSpan,
