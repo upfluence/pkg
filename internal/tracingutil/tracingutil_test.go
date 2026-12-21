@@ -1,168 +1,134 @@
 package tracingutil
 
 import (
-	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/upfluence/errors"
 	"github.com/upfluence/tracing"
 	"github.com/upfluence/tracing/record"
-	"github.com/upfluence/tracing/tracingtest"
+
+	"github.com/upfluence/pkg/v2/internal/tracingutil/spantest"
 )
+
+func withTracer(o Options) func(tracing.Tracer) Options {
+	return func(t tracing.Tracer) Options {
+		o.Tracer = t
+
+		return o
+	}
+}
+
+func noTracer(tracing.Tracer) Options { return Options{} }
 
 func TestOptionsStartSpan(t *testing.T) {
 	const spanName = "foo"
 
-	var (
-		t0 = time.Date(2026, time.December, 10, 12, 0, 0, 0, time.UTC)
-
-		sc = func(span uint64) record.SpanContext {
-			return record.SpanContext{
-				TraceID:    tracingtest.TraceID(1),
-				SpanID:     tracingtest.SpanID(span),
-				TraceFlags: record.FlagsSampled,
-			}
-		}
-		root = record.Span{
-			Name:        "root",
-			SpanContext: sc(1),
-			StartTime:   t0,
-			EndTime:     t0,
-		}
-	)
+	errFoo := errors.New("foo failed")
 
 	for _, tt := range []struct {
 		name string
 
-		haveNoTracer   bool
-		haveRootSpans  bool
-		haveAttributes []record.Attribute
-		haveParent     bool
-		haveErr        error
+		haveOptions func(tracing.Tracer) Options
+		haveContext spantest.ContextFunc
+		haveErr     error
 
-		wantSpans []record.Span
+		wantSpanContext record.SpanContext
+		wantSpans       []record.Span
 	}{
 		{
-			name:       "child span",
-			haveParent: true,
+			name:            "child span",
+			haveOptions:     withTracer(Options{}),
+			haveContext:     spantest.ParentSpan,
+			wantSpanContext: spantest.SpanContext(1, 2),
 			wantSpans: []record.Span{
-				{
-					Name:        spanName,
-					SpanContext: sc(2),
-					Parent:      sc(1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  []record.Attribute{record.Bool("bar", true)},
-				},
-				root,
+				spantest.Span(
+					spanName,
+					spantest.SpanContext(1, 2),
+					spantest.WithParent(spantest.SpanContext(1, 1)),
+					spantest.WithAttributes(record.Bool("bar", true)),
+				),
+				spantest.Root(),
 			},
 		},
 		{
-			name:           "child span with the attributes of the options",
-			haveAttributes: []record.Attribute{record.String("baz", "qux")},
-			haveParent:     true,
+			name: "child span with the attributes of the options",
+			haveOptions: withTracer(
+				Options{Attributes: []record.Attribute{record.String("baz", "qux")}},
+			),
+			haveContext:     spantest.ParentSpan,
+			wantSpanContext: spantest.SpanContext(1, 2),
 			wantSpans: []record.Span{
-				{
-					Name:        spanName,
-					SpanContext: sc(2),
-					Parent:      sc(1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes: []record.Attribute{
+				spantest.Span(
+					spanName,
+					spantest.SpanContext(1, 2),
+					spantest.WithParent(spantest.SpanContext(1, 1)),
+					spantest.WithAttributes(
 						record.String("baz", "qux"),
 						record.Bool("bar", true),
-					},
-				},
-				root,
+					),
+				),
+				spantest.Root(),
 			},
 		},
 		{
-			name:       "child span with an error",
-			haveParent: true,
-			haveErr:    errors.New("foo failed"),
+			name:            "child span with an error",
+			haveOptions:     withTracer(Options{}),
+			haveContext:     spantest.ParentSpan,
+			haveErr:         errFoo,
+			wantSpanContext: spantest.SpanContext(1, 2),
 			wantSpans: []record.Span{
-				{
-					Name:        spanName,
-					SpanContext: sc(2),
-					Parent:      sc(1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  []record.Attribute{record.Bool("bar", true)},
-					Events: []record.Event{
-						{
-							Name: "exception",
-							Time: t0,
-							Attributes: []record.Attribute{
-								record.String("exception.message", "foo failed"),
-								record.String("exception.type", "*opaque.opaqueError"),
-							},
-						},
-					},
-					Status: record.Status{
-						Code:        record.StatusError,
-						Description: "foo failed",
-					},
-				},
-				root,
+				spantest.Span(
+					spanName,
+					spantest.SpanContext(1, 2),
+					spantest.WithParent(spantest.SpanContext(1, 1)),
+					spantest.WithAttributes(record.Bool("bar", true)),
+					spantest.WithError(errFoo),
+				),
+				spantest.Root(),
 			},
 		},
 		{
-			name:         "no tracer",
-			haveNoTracer: true,
-			haveParent:   true,
-			wantSpans:    []record.Span{root},
+			name:            "no tracer",
+			haveOptions:     noTracer,
+			haveContext:     spantest.ParentSpan,
+			wantSpanContext: spantest.SpanContext(1, 1),
+			wantSpans:       []record.Span{spantest.Root()},
 		},
 		{
-			name: "no parent span",
+			name:        "no parent span",
+			haveOptions: withTracer(Options{}),
+			haveContext: spantest.NoParentSpan,
 		},
 		{
-			name:          "no parent span with root spans",
-			haveRootSpans: true,
+			name:            "no parent span with root spans",
+			haveOptions:     withTracer(Options{RootSpans: true}),
+			haveContext:     spantest.NoParentSpan,
+			wantSpanContext: spantest.SpanContext(1, 1),
 			wantSpans: []record.Span{
-				{
-					Name:        spanName,
-					SpanContext: sc(1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  []record.Attribute{record.Bool("bar", true)},
-				},
+				spantest.Span(
+					spanName,
+					spantest.SpanContext(1, 1),
+					spantest.WithAttributes(record.Bool("bar", true)),
+				),
 			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			var (
-				c      = tracingtest.NewCollector()
-				tracer = tracing.NewTracer(
-					tracing.WithCollector(c),
-					tracing.WithIDGenerator(tracingtest.NewIDGenerator()),
-					tracing.WithClock(tracingtest.NewClock(t0)),
-				)
+			r := spantest.NewRecorder()
+			ctx, parent := tt.haveContext(r.Tracer)
 
-				ctx    = context.Background()
-				parent = tracing.NoopSpan
-				opts   = Options{
-					Tracer:     tracer,
-					RootSpans:  tt.haveRootSpans,
-					Attributes: tt.haveAttributes,
-				}
+			ctx, span := tt.haveOptions(r.Tracer).StartSpan(
+				ctx,
+				spanName,
+				record.Bool("bar", true),
 			)
-
-			if tt.haveNoTracer {
-				opts.Tracer = nil
-			}
-
-			if tt.haveParent {
-				ctx, parent = tracer.Start(ctx, "root")
-			}
-
-			_, span := opts.StartSpan(ctx, spanName, record.Bool("bar", true))
 
 			EndSpan(span, tt.haveErr)
 			parent.End()
 
-			assert.Equal(t, tt.wantSpans, c.Spans())
+			assert.Equal(t, tt.wantSpanContext, tracing.SpanContextFromContext(ctx))
+			assert.Equal(t, tt.wantSpans, r.Spans())
 		})
 	}
 }
