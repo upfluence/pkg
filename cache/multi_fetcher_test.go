@@ -6,11 +6,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/upfluence/errors"
+	"github.com/upfluence/errors/errtest"
 	"github.com/upfluence/tracing"
 	"github.com/upfluence/tracing/record"
 
 	"github.com/upfluence/pkg/v2/cache/policy/size"
+	"github.com/upfluence/pkg/v2/internal/tracingutil/spantest"
 )
 
 type staticMultiFetcher[K comparable, V any] struct {
@@ -88,136 +89,158 @@ func TestWrapMultiFetcher(t *testing.T) {
 	assert.Equal(t, map[string]string{"foo": "buz", "baz": "qux"}, res)
 }
 
-func TestWrapMultiFetcherTracing(t *testing.T) {
-	var (
-		root     = testSpan("root", spanContext(1, 1), record.SpanContext{})
-		fetchErr = errors.New("singleflight: fetch: fetch failed")
-		attrs    = func(keys, hits, misses int) []record.Attribute {
-			return []record.Attribute{
-				record.Int("cache.keys", keys),
-				record.Int("cache.hits", hits),
-				record.Int("cache.misses", misses),
+func tracedMultiFetcher(t tracing.Tracer, err error) MultiFetcher[string, string] {
+	return &staticMultiFetcher[string, string]{
+		fn: func(ctx context.Context, ks []string) (map[string]string, error) {
+			_, span := t.Start(ctx, "next")
+			defer span.End()
+
+			res := make(map[string]string, len(ks))
+
+			for _, k := range ks {
+				res[k] = k
 			}
-		}
-	)
+
+			return res, err
+		},
+	}
+}
+
+func TestWrapMultiFetcherTracing(t *testing.T) {
+	multiFetchSpan := func(sc, parent record.SpanContext, keys, hits, misses int, opts ...spantest.SpanOption) record.Span {
+		return spantest.Span(
+			spanMultiFetch,
+			sc,
+			append(
+				[]spantest.SpanOption{
+					spantest.WithParent(parent),
+					spantest.WithAttributes(
+						record.Int("cache.keys", keys),
+						record.Int("cache.hits", hits),
+						record.Int("cache.misses", misses),
+					),
+				},
+				opts...,
+			)...,
+		)
+	}
 
 	for _, tt := range []struct {
 		name string
 
 		haveOpts     []FetcherOption
+		haveContext  spantest.ContextFunc
 		haveKeys     []string
-		haveErr      error
-		haveNoParent bool
+		haveFetchErr error
 
-		wantErr   error
+		want      map[string]string
+		assertErr errtest.ErrorAssertion
 		wantSpans []record.Span
 	}{
 		{
-			name:     "all hits",
-			haveKeys: []string{"foo"},
+			name:        "all hits",
+			haveContext: spantest.ParentSpan,
+			haveKeys:    []string{"foo"},
+			want:        map[string]string{"foo": "foo"},
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				testSpan(
-					spanMultiFetch,
-					spanContext(1, 2),
-					spanContext(1, 1),
-					attrs(1, 1, 0)...,
+				multiFetchSpan(
+					spantest.SpanContext(1, 2),
+					spantest.SpanContext(1, 1),
+					1,
+					1,
+					0,
 				),
-				root,
+				spantest.Root(),
 			},
 		},
 		{
-			name:     "hits and misses",
-			haveKeys: []string{"foo", "bar", "baz"},
+			name:        "hits and misses",
+			haveContext: spantest.ParentSpan,
+			haveKeys:    []string{"foo", "bar", "baz"},
+			want:        map[string]string{"foo": "foo", "bar": "bar", "baz": "baz"},
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				testSpan(
-					spanMultiFetch,
-					spanContext(1, 2),
-					spanContext(1, 1),
-					attrs(3, 1, 2)...,
+				multiFetchSpan(
+					spantest.SpanContext(1, 2),
+					spantest.SpanContext(1, 1),
+					3,
+					1,
+					2,
 				),
-				testSpan("next", spanContext(1, 3), spanContext(1, 2)),
-				root,
+				nextSpan(spantest.SpanContext(1, 3), spantest.SpanContext(1, 2)),
+				spantest.Root(),
 			},
 		},
 		{
-			name:     "fetch fails",
-			haveKeys: []string{"bar"},
-			haveErr:  errFetch,
-			wantErr:  errFetch,
-			wantSpans: []record.Span{
-				withError(
-					testSpan(
-						spanMultiFetch,
-						spanContext(1, 2),
-						spanContext(1, 1),
-						attrs(1, 0, 1)...,
-					),
-					fetchErr,
-					"*stacktrace.withFrame",
-				),
-				testSpan("next", spanContext(1, 3), spanContext(1, 2)),
-				root,
-			},
-		},
-		{
-			name:         "no parent span",
-			haveKeys:     []string{"foo"},
-			haveNoParent: true,
-		},
-		{
-			name:         "no parent span with root spans",
-			haveOpts:     []FetcherOption{WithTracingRootSpans()},
+			name:         "fetch fails",
+			haveContext:  spantest.ParentSpan,
 			haveKeys:     []string{"bar"},
-			haveNoParent: true,
+			haveFetchErr: errFetch,
+			assertErr:    errtest.ErrorCause(errFetch),
 			wantSpans: []record.Span{
-				testSpan(
-					spanMultiFetch,
-					spanContext(1, 1),
-					record.SpanContext{},
-					attrs(1, 0, 1)...,
+				multiFetchSpan(
+					spantest.SpanContext(1, 2),
+					spantest.SpanContext(1, 1),
+					1,
+					0,
+					1,
+					spantest.WithException(
+						"singleflight: fetch: fetch failed",
+						wrappedErr,
+					),
 				),
-				testSpan("next", spanContext(1, 2), spanContext(1, 1)),
+				nextSpan(spantest.SpanContext(1, 3), spantest.SpanContext(1, 2)),
+				spantest.Root(),
+			},
+		},
+		{
+			name:        "no parent span",
+			haveContext: spantest.NoParentSpan,
+			haveKeys:    []string{"foo"},
+			want:        map[string]string{"foo": "foo"},
+			assertErr:   errtest.NoError(),
+		},
+		{
+			name:        "no parent span with root spans",
+			haveOpts:    []FetcherOption{WithTracingRootSpans()},
+			haveContext: spantest.NoParentSpan,
+			haveKeys:    []string{"bar"},
+			want:        map[string]string{"bar": "bar"},
+			assertErr:   errtest.NoError(),
+			wantSpans: []record.Span{
+				multiFetchSpan(
+					spantest.SpanContext(1, 1),
+					record.SpanContext{},
+					1,
+					0,
+					1,
+				),
+				nextSpan(spantest.SpanContext(1, 2), spantest.SpanContext(1, 1)),
 			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var (
-				tracer, c = newTestTracer()
-				ctx       = context.Background()
-				span      = tracing.NoopSpan
+				r         = spantest.NewRecorder()
+				ctx, span = tt.haveContext(r.Tracer)
 				cache     = NewStringCache[string]()
-				fetcher   = WrapMultiFetcher[string, string](
-					&staticMultiFetcher[string, string]{
-						fn: func(ctx context.Context, ks []string) (map[string]string, error) {
-							_, span := tracer.Start(ctx, "next")
-							defer span.End()
-
-							res := make(map[string]string, len(ks))
-
-							for _, k := range ks {
-								res[k] = k
-							}
-
-							return res, tt.haveErr
-						},
-					},
+				fetcher   = WrapMultiFetcher(
+					tracedMultiFetcher(r.Tracer, tt.haveFetchErr),
 					cache,
-					append(tt.haveOpts, WithTracer(tracer))...,
+					append(tt.haveOpts, WithTracer(r.Tracer))...,
 				)
 			)
 
 			require.NoError(t, cache.Set("foo", "foo"))
 
-			if !tt.haveNoParent {
-				ctx, span = tracer.Start(ctx, "root")
-			}
-
-			_, err := fetcher.Fetch(ctx, tt.haveKeys)
+			res, err := fetcher.Fetch(ctx, tt.haveKeys)
 
 			span.End()
 
-			require.ErrorIs(t, err, tt.wantErr)
-			assert.Equal(t, tt.wantSpans, c.Spans())
+			tt.assertErr.Assert(t, err)
+			assert.Equal(t, tt.want, res)
+			assert.Equal(t, tt.wantSpans, r.Spans())
 		})
 	}
 }

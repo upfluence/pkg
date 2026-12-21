@@ -4,16 +4,16 @@ import (
 	"context"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/upfluence/errors"
+	"github.com/upfluence/errors/errtest"
 	"github.com/upfluence/tracing"
 	"github.com/upfluence/tracing/record"
-	"github.com/upfluence/tracing/tracingtest"
 
 	"github.com/upfluence/pkg/v2/cache/policy/size"
+	"github.com/upfluence/pkg/v2/internal/tracingutil/spantest"
 )
 
 type staticFetcher[K, V any] struct {
@@ -85,197 +85,179 @@ func TestWrapFetcher(t *testing.T) {
 	assert.Equal(t, "buz", v)
 }
 
-var (
-	t0 = time.Date(2026, time.December, 10, 12, 0, 0, 0, time.UTC)
+var errFetch = errors.New("fetch failed")
 
-	errFetch = errors.New("fetch failed")
-)
+// wrappedErr is the type of the errors wrapped by the fetchers.
+const wrappedErr = "*stacktrace.withFrame"
 
-func newTestTracer() (tracing.Tracer, *tracingtest.Collector) {
-	c := tracingtest.NewCollector()
-
-	return tracing.NewTracer(
-		tracing.WithCollector(c),
-		tracing.WithIDGenerator(tracingtest.NewIDGenerator()),
-		tracing.WithClock(tracingtest.NewClock(t0)),
-	), c
+func fetchSpan(sc, parent record.SpanContext, attrs ...record.Attribute) record.Span {
+	return spantest.Span(
+		spanFetch,
+		sc,
+		spantest.WithParent(parent),
+		spantest.WithAttributes(attrs...),
+	)
 }
 
-func spanContext(trace, span uint64) record.SpanContext {
-	return record.SpanContext{
-		TraceID:    tracingtest.TraceID(trace),
-		SpanID:     tracingtest.SpanID(span),
-		TraceFlags: record.FlagsSampled,
-	}
+func nextSpan(sc, parent record.SpanContext) record.Span {
+	return spantest.Span("next", sc, spantest.WithParent(parent))
 }
 
-func testSpan(name string, sc, parent record.SpanContext, attrs ...record.Attribute) record.Span {
-	return record.Span{
-		Name:        name,
-		SpanContext: sc,
-		Parent:      parent,
-		StartTime:   t0,
-		EndTime:     t0,
-		Attributes:  attrs,
-	}
-}
+func tracedFetcher(t tracing.Tracer, err error) Fetcher[string, string] {
+	return &staticFetcher[string, string]{
+		fn: func(ctx context.Context, _ string) (string, error) {
+			_, span := t.Start(ctx, "next")
+			defer span.End()
 
-func withError(s record.Span, err error, typ string) record.Span {
-	s.Events = []record.Event{
-		{
-			Name: "exception",
-			Time: t0,
-			Attributes: []record.Attribute{
-				record.String("exception.message", err.Error()),
-				record.String("exception.type", typ),
-			},
+			return "bar", err
 		},
 	}
-	s.Status = record.Status{
-		Code:        record.StatusError,
-		Description: err.Error(),
-	}
+}
 
-	return s
+func emptyCache(*testing.T) Cache[string, string] {
+	return NewStringCache[string]()
+}
+
+func cachedFoo(t *testing.T) Cache[string, string] {
+	c := NewStringCache[string]()
+
+	require.NoError(t, c.Set("foo", "bar"))
+
+	return c
 }
 
 func TestWrapFetcherTracing(t *testing.T) {
-	var (
-		root     = testSpan("root", spanContext(1, 1), record.SpanContext{})
-		fetchErr = errors.New("singleflight: fetch: fetch failed")
-	)
-
 	for _, tt := range []struct {
 		name string
 
 		haveOpts     []FetcherOption
-		haveCached   bool
-		haveErr      error
-		haveNoParent bool
+		haveCache    func(*testing.T) Cache[string, string]
+		haveContext  spantest.ContextFunc
+		haveFetchErr error
 
-		wantErr   error
+		want      string
+		assertErr errtest.ErrorAssertion
 		wantSpans []record.Span
 	}{
 		{
-			name:       "hit",
-			haveCached: true,
+			name:        "hit",
+			haveCache:   cachedFoo,
+			haveContext: spantest.ParentSpan,
+			want:        "bar",
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				testSpan(
-					spanFetch,
-					spanContext(1, 2),
-					spanContext(1, 1),
+				fetchSpan(
+					spantest.SpanContext(1, 2),
+					spantest.SpanContext(1, 1),
 					record.Bool("cache.hit", true),
 				),
-				root,
+				spantest.Root(),
 			},
 		},
 		{
-			name: "miss",
+			name:        "miss",
+			haveCache:   emptyCache,
+			haveContext: spantest.ParentSpan,
+			want:        "bar",
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				testSpan(
-					spanFetch,
-					spanContext(1, 2),
-					spanContext(1, 1),
+				fetchSpan(
+					spantest.SpanContext(1, 2),
+					spantest.SpanContext(1, 1),
 					record.Bool("cache.hit", false),
 					record.Bool("cache.shared", false),
 				),
-				testSpan("next", spanContext(1, 3), spanContext(1, 2)),
-				root,
+				nextSpan(spantest.SpanContext(1, 3), spantest.SpanContext(1, 2)),
+				spantest.Root(),
 			},
 		},
 		{
-			name:    "fetch fails",
-			haveErr: errFetch,
-			wantErr: errFetch,
+			name:         "fetch fails",
+			haveCache:    emptyCache,
+			haveContext:  spantest.ParentSpan,
+			haveFetchErr: errFetch,
+			assertErr:    errtest.ErrorCause(errFetch),
 			wantSpans: []record.Span{
-				withError(
-					testSpan(
-						spanFetch,
-						spanContext(1, 2),
-						spanContext(1, 1),
+				spantest.Span(
+					spanFetch,
+					spantest.SpanContext(1, 2),
+					spantest.WithParent(spantest.SpanContext(1, 1)),
+					spantest.WithAttributes(
 						record.Bool("cache.hit", false),
 						record.Bool("cache.shared", false),
 					),
-					fetchErr,
-					"*stacktrace.withFrame",
+					spantest.WithException(
+						"singleflight: fetch: fetch failed",
+						wrappedErr,
+					),
 				),
-				testSpan("next", spanContext(1, 3), spanContext(1, 2)),
-				root,
+				nextSpan(spantest.SpanContext(1, 3), spantest.SpanContext(1, 2)),
+				spantest.Root(),
 			},
 		},
 		{
-			name:         "no parent span",
-			haveNoParent: true,
+			name:        "no parent span",
+			haveCache:   emptyCache,
+			haveContext: spantest.NoParentSpan,
+			want:        "bar",
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				testSpan("next", spanContext(1, 1), record.SpanContext{}),
+				spantest.Span("next", spantest.SpanContext(1, 1)),
 			},
 		},
 		{
-			name:         "no parent span with root spans",
-			haveOpts:     []FetcherOption{WithTracingRootSpans()},
-			haveNoParent: true,
+			name:        "no parent span with root spans",
+			haveOpts:    []FetcherOption{WithTracingRootSpans()},
+			haveCache:   emptyCache,
+			haveContext: spantest.NoParentSpan,
+			want:        "bar",
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				testSpan(
-					spanFetch,
-					spanContext(1, 1),
+				fetchSpan(
+					spantest.SpanContext(1, 1),
 					record.SpanContext{},
 					record.Bool("cache.hit", false),
 					record.Bool("cache.shared", false),
 				),
-				testSpan("next", spanContext(1, 2), spanContext(1, 1)),
+				nextSpan(spantest.SpanContext(1, 2), spantest.SpanContext(1, 1)),
 			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var (
-				tracer, c = newTestTracer()
-				ctx       = context.Background()
-				span      = tracing.NoopSpan
-				cache     = NewStringCache[string]()
-				fetcher   = WrapFetcher[string, string](
-					&staticFetcher[string, string]{
-						fn: func(ctx context.Context, _ string) (string, error) {
-							_, span := tracer.Start(ctx, "next")
-							defer span.End()
-
-							return "bar", tt.haveErr
-						},
-					},
-					cache,
-					append(tt.haveOpts, WithTracer(tracer))...,
+				r         = spantest.NewRecorder()
+				ctx, span = tt.haveContext(r.Tracer)
+				fetcher   = WrapFetcher(
+					tracedFetcher(r.Tracer, tt.haveFetchErr),
+					tt.haveCache(t),
+					append(tt.haveOpts, WithTracer(r.Tracer))...,
 				)
 			)
 
-			if tt.haveCached {
-				require.NoError(t, cache.Set("foo", "bar"))
-			}
-
-			if !tt.haveNoParent {
-				ctx, span = tracer.Start(ctx, "root")
-			}
-
-			_, err := fetcher.Fetch(ctx, "foo")
+			v, err := fetcher.Fetch(ctx, "foo")
 
 			span.End()
 
-			require.ErrorIs(t, err, tt.wantErr)
-			assert.Equal(t, tt.wantSpans, c.Spans())
+			tt.assertErr.Assert(t, err)
+			assert.Equal(t, tt.want, v)
+			assert.Equal(t, tt.wantSpans, r.Spans())
 		})
 	}
 }
 
 func TestWrapFetcherTracingShared(t *testing.T) {
 	var (
-		tracer, c = newTestTracer()
-		wg        sync.WaitGroup
+		r           = spantest.NewRecorder()
+		tr, joinedc = spantest.NotifyEvent(r.Tracer, "singleflight.join")
+		wg          sync.WaitGroup
 
 		startedc = make(chan struct{})
 		releasec = make(chan struct{})
 
-		fetcher = WrapFetcher[string, string](
+		fetcher = WrapFetcher(
 			&staticFetcher[string, string]{
 				fn: func(ctx context.Context, _ string) (string, error) {
-					_, span := tracer.Start(ctx, "next")
+					_, span := r.Tracer.Start(ctx, "next")
 					defer span.End()
 
 					close(startedc)
@@ -285,7 +267,7 @@ func TestWrapFetcherTracingShared(t *testing.T) {
 				},
 			},
 			NewStringCache[string](),
-			WithTracer(tracer),
+			WithTracer(tr),
 		)
 
 		vs   [2]string
@@ -294,7 +276,7 @@ func TestWrapFetcherTracingShared(t *testing.T) {
 		fetch = func(i int, name string) {
 			defer wg.Done()
 
-			ctx, span := tracer.Start(context.Background(), name)
+			ctx, span := r.Tracer.Start(context.Background(), name)
 			defer span.End()
 
 			vs[i], errs[i] = fetcher.Fetch(ctx, "foo")
@@ -309,53 +291,47 @@ func TestWrapFetcherTracingShared(t *testing.T) {
 
 	go fetch(1, "follower")
 
-	time.Sleep(10 * time.Millisecond)
+	<-joinedc
 	close(releasec)
 	wg.Wait()
 
-	require.Equal(t, [2]error{}, errs)
+	assert.Equal(t, [2]error{}, errs)
 	assert.Equal(t, [2]string{"bar", "bar"}, vs)
-
-	follower := testSpan(
-		spanFetch,
-		spanContext(2, 5),
-		spanContext(2, 4),
-		record.Bool("cache.hit", false),
-		record.Bool("cache.shared", true),
-	)
-
-	follower.Events = []record.Event{
-		{
-			Name: "singleflight.join",
-			Time: t0,
-			Attributes: []record.Attribute{
-				record.String(
-					"singleflight.leader.trace_id",
-					tracingtest.TraceID(1).String(),
-				),
-				record.String(
-					"singleflight.leader.span_id",
-					tracingtest.SpanID(2).String(),
-				),
-			},
-		},
-	}
-
 	assert.Equal(
 		t,
 		[]record.Span{
-			testSpan(
-				spanFetch,
-				spanContext(1, 2),
-				spanContext(1, 1),
+			fetchSpan(
+				spantest.SpanContext(1, 2),
+				spantest.SpanContext(1, 1),
 				record.Bool("cache.hit", false),
 				record.Bool("cache.shared", false),
 			),
-			follower,
-			testSpan("follower", spanContext(2, 4), record.SpanContext{}),
-			testSpan("leader", spanContext(1, 1), record.SpanContext{}),
-			testSpan("next", spanContext(1, 3), spanContext(1, 2)),
+			spantest.Span(
+				spanFetch,
+				spantest.SpanContext(2, 5),
+				spantest.WithParent(spantest.SpanContext(2, 4)),
+				spantest.WithAttributes(
+					record.Bool("cache.hit", false),
+					record.Bool("cache.shared", true),
+				),
+				spantest.WithEvents(
+					spantest.Event(
+						"singleflight.join",
+						record.String(
+							"singleflight.leader.trace_id",
+							spantest.SpanContext(1, 2).TraceID.String(),
+						),
+						record.String(
+							"singleflight.leader.span_id",
+							spantest.SpanContext(1, 2).SpanID.String(),
+						),
+					),
+				),
+			),
+			spantest.Span("follower", spantest.SpanContext(2, 4)),
+			spantest.Span("leader", spantest.SpanContext(1, 1)),
+			nextSpan(spantest.SpanContext(1, 3), spantest.SpanContext(1, 2)),
 		},
-		c.Spans(),
+		r.Spans(),
 	)
 }
