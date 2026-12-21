@@ -10,9 +10,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/upfluence/errors"
-	"github.com/upfluence/tracing"
+	"github.com/upfluence/errors/errtest"
 	"github.com/upfluence/tracing/record"
-	"github.com/upfluence/tracing/tracingtest"
+
+	"github.com/upfluence/pkg/v2/internal/tracingutil/spantest"
 )
 
 type entity struct {
@@ -266,313 +267,245 @@ func TestConcurrentGetPutDiscard(t *testing.T) {
 	assert.NoError(t, p.Close())
 }
 
+func openEntity(context.Context) (*entity, error) {
+	return &entity{isOpen: true}, nil
+}
+
+func failingOpen(err error) Factory[*entity] {
+	return func(context.Context) (*entity, error) {
+		return &entity{isOpen: true, openErr: err}, nil
+	}
+}
+
+func failingFactory(err error) Factory[*entity] {
+	return func(context.Context) (*entity, error) { return nil, err }
+}
+
+func noSetup(*testing.T, *Pool[*entity]) {}
+
+func idleEntity(t *testing.T, p *Pool[*entity]) {
+	e, err := p.Get(context.Background())
+
+	require.NoError(t, err)
+	require.NoError(t, p.Put(e))
+}
+
+func staleEntity(t *testing.T, p *Pool[*entity]) {
+	e, err := p.Get(context.Background())
+
+	require.NoError(t, err)
+	require.NoError(t, p.Put(e))
+
+	e.isOpen = false
+}
+
+func checkedOutEntity(t *testing.T, p *Pool[*entity]) {
+	e, err := p.Get(context.Background())
+
+	require.NoError(t, err)
+
+	t.Cleanup(func() { assert.NoError(t, p.Discard(e)) })
+}
+
+func gotEntity(t *testing.T, p *Pool[*entity], e *entity) {
+	assert.Equal(t, &entity{opened: 1, isOpen: true}, e)
+	assert.NoError(t, p.Discard(e))
+}
+
+func noEntity(t *testing.T, _ *Pool[*entity], e *entity) {
+	assert.Nil(t, e)
+}
+
 func TestGetTracing(t *testing.T) {
 	var (
-		t0 = time.Date(2026, time.December, 10, 12, 0, 0, 0, time.UTC)
-
 		errFactory = errors.New("factory failed")
 		errOpen    = errors.New("open failed")
 
-		sc = func(span uint64) record.SpanContext {
-			return record.SpanContext{
-				TraceID:    tracingtest.TraceID(1),
-				SpanID:     tracingtest.SpanID(span),
-				TraceFlags: record.FlagsSampled,
-			}
-		}
-		errorEvent = func(err error, typ string) record.Event {
-			return record.Event{
-				Name: "exception",
-				Time: t0,
-				Attributes: []record.Attribute{
-					record.String("exception.message", err.Error()),
-					record.String("exception.type", typ),
-				},
-			}
-		}
-		errorStatus = func(err error) record.Status {
-			return record.Status{
-				Code:        record.StatusError,
-				Description: err.Error(),
-			}
-		}
-		getAttributes = func(size, idle, checkedOut, stale int, source string) []record.Attribute {
-			attrs := []record.Attribute{
+		getAttributes = func(size, idle, checkedOut, stale int) spantest.SpanOption {
+			return spantest.WithAttributes(
 				record.Int("pool.size", size),
 				record.Int("pool.idle", idle),
 				record.Int("pool.checked_out", checkedOut),
 				record.Int("pool.get.stale", stale),
-			}
-
-			if source != "" {
-				attrs = append(attrs, record.String("pool.get.source", source))
-			}
-
-			return attrs
+			)
 		}
-
-		root = record.Span{
-			Name:        "root",
-			SpanContext: sc(1),
-			StartTime:   t0,
-			EndTime:     t0,
+		sourceAttribute = func(source string) spantest.SpanOption {
+			return spantest.WithAttributes(record.String("pool.get.source", source))
 		}
-		openSpan = record.Span{
-			Name:        spanOpen,
-			SpanContext: sc(3),
-			Parent:      sc(2),
-			StartTime:   t0,
-			EndTime:     t0,
+		getSpan = func(opts ...spantest.SpanOption) record.Span {
+			return spantest.Span(
+				spanGet,
+				spantest.SpanContext(1, 2),
+				append(
+					[]spantest.SpanOption{
+						spantest.WithParent(spantest.SpanContext(1, 1)),
+					},
+					opts...,
+				)...,
+			)
+		}
+		openSpan = func(opts ...spantest.SpanOption) record.Span {
+			return spantest.Span(
+				spanOpen,
+				spantest.SpanContext(1, 3),
+				append(
+					[]spantest.SpanOption{
+						spantest.WithParent(spantest.SpanContext(1, 2)),
+					},
+					opts...,
+				)...,
+			)
 		}
 	)
 
 	for _, tt := range []struct {
 		name string
 
-		haveOpts       []Option
-		haveFactoryErr error
-		haveOpenErr    error
-		haveNoParent   bool
-		haveCanceled   bool
-		haveSetup      func(*testing.T, *Pool[*entity]) []*entity
+		haveOpts    []Option
+		haveFactory Factory[*entity]
+		haveSetup   func(*testing.T, *Pool[*entity])
+		haveContext spantest.ContextFunc
 
-		wantErr   error
-		wantSpans []record.Span
+		assertEntity func(*testing.T, *Pool[*entity], *entity)
+		assertErr    errtest.ErrorAssertion
+		wantSpans    []record.Span
 	}{
 		{
-			name: "new entity",
+			name:         "new entity",
+			haveFactory:  openEntity,
+			haveSetup:    noSetup,
+			haveContext:  spantest.ParentSpan,
+			assertEntity: gotEntity,
+			assertErr:    errtest.NoError(),
 			wantSpans: []record.Span{
-				{
-					Name:        spanGet,
-					SpanContext: sc(2),
-					Parent:      sc(1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  getAttributes(10, 0, 0, 0, "new"),
-				},
-				openSpan,
-				root,
+				getSpan(getAttributes(10, 0, 0, 0), sourceAttribute("new")),
+				openSpan(),
+				spantest.Root(),
 			},
 		},
 		{
-			name: "idle entity",
-			haveSetup: func(t *testing.T, p *Pool[*entity]) []*entity {
-				e, err := p.Get(context.Background())
-
-				require.NoError(t, err)
-				require.NoError(t, p.Put(e))
-
-				return nil
-			},
+			name:         "idle entity",
+			haveFactory:  openEntity,
+			haveSetup:    idleEntity,
+			haveContext:  spantest.ParentSpan,
+			assertEntity: gotEntity,
+			assertErr:    errtest.NoError(),
 			wantSpans: []record.Span{
-				{
-					Name:        spanGet,
-					SpanContext: sc(2),
-					Parent:      sc(1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  getAttributes(10, 1, 0, 0, "idle"),
-				},
-				root,
+				getSpan(getAttributes(10, 1, 0, 0), sourceAttribute("idle")),
+				spantest.Root(),
 			},
 		},
 		{
-			name: "stale idle entity replaced by a new one",
-			haveSetup: func(t *testing.T, p *Pool[*entity]) []*entity {
-				e, err := p.Get(context.Background())
-
-				require.NoError(t, err)
-				require.NoError(t, p.Put(e))
-
-				e.isOpen = false
-
-				return nil
-			},
+			name:         "stale idle entity replaced by a new one",
+			haveFactory:  openEntity,
+			haveSetup:    staleEntity,
+			haveContext:  spantest.ParentSpan,
+			assertEntity: gotEntity,
+			assertErr:    errtest.NoError(),
 			wantSpans: []record.Span{
-				{
-					Name:        spanGet,
-					SpanContext: sc(2),
-					Parent:      sc(1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  getAttributes(10, 1, 0, 1, "new"),
-				},
-				openSpan,
-				root,
+				getSpan(getAttributes(10, 1, 0, 1), sourceAttribute("new")),
+				openSpan(),
+				spantest.Root(),
 			},
 		},
 		{
 			name:         "context canceled while the pool is full",
 			haveOpts:     []Option{WithSize(1)},
-			haveCanceled: true,
-			haveSetup: func(t *testing.T, p *Pool[*entity]) []*entity {
-				e, err := p.Get(context.Background())
-
-				require.NoError(t, err)
-
-				return []*entity{e}
-			},
-			wantErr: context.Canceled,
+			haveFactory:  openEntity,
+			haveSetup:    checkedOutEntity,
+			haveContext:  spantest.Canceled(spantest.ParentSpan),
+			assertEntity: noEntity,
+			assertErr:    errtest.ErrorEqual(context.Canceled),
 			wantSpans: []record.Span{
-				{
-					Name:        spanGet,
-					SpanContext: sc(2),
-					Parent:      sc(1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  getAttributes(1, 0, 1, 0, ""),
-					Events: []record.Event{
-						errorEvent(context.Canceled, "*errors.errorString"),
-					},
-					Status: errorStatus(context.Canceled),
-				},
-				root,
+				getSpan(
+					getAttributes(1, 0, 1, 0),
+					spantest.WithError(context.Canceled),
+				),
+				spantest.Root(),
 			},
 		},
 		{
-			name:           "factory fails",
-			haveFactoryErr: errFactory,
-			wantErr:        errFactory,
+			name:         "factory fails",
+			haveFactory:  failingFactory(errFactory),
+			haveSetup:    noSetup,
+			haveContext:  spantest.ParentSpan,
+			assertEntity: noEntity,
+			assertErr:    errtest.ErrorEqual(errFactory),
 			wantSpans: []record.Span{
-				{
-					Name:        spanGet,
-					SpanContext: sc(2),
-					Parent:      sc(1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  getAttributes(10, 0, 0, 0, ""),
-					Events: []record.Event{
-						errorEvent(errFactory, "*opaque.opaqueError"),
-					},
-					Status: errorStatus(errFactory),
-				},
-				{
-					Name:        spanOpen,
-					SpanContext: sc(3),
-					Parent:      sc(2),
-					StartTime:   t0,
-					EndTime:     t0,
-					Events: []record.Event{
-						errorEvent(errFactory, "*opaque.opaqueError"),
-					},
-					Status: errorStatus(errFactory),
-				},
-				root,
+				getSpan(
+					getAttributes(10, 0, 0, 0),
+					spantest.WithError(errFactory),
+				),
+				openSpan(spantest.WithError(errFactory)),
+				spantest.Root(),
 			},
 		},
 		{
-			name:        "open fails",
-			haveOpenErr: errOpen,
-			wantErr:     errOpen,
+			name:         "open fails",
+			haveFactory:  failingOpen(errOpen),
+			haveSetup:    noSetup,
+			haveContext:  spantest.ParentSpan,
+			assertEntity: noEntity,
+			assertErr:    errtest.ErrorEqual(errOpen),
 			wantSpans: []record.Span{
-				{
-					Name:        spanGet,
-					SpanContext: sc(2),
-					Parent:      sc(1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  getAttributes(10, 0, 0, 0, ""),
-					Events: []record.Event{
-						errorEvent(errOpen, "*opaque.opaqueError"),
-					},
-					Status: errorStatus(errOpen),
-				},
-				{
-					Name:        spanOpen,
-					SpanContext: sc(3),
-					Parent:      sc(2),
-					StartTime:   t0,
-					EndTime:     t0,
-					Events: []record.Event{
-						errorEvent(errOpen, "*opaque.opaqueError"),
-					},
-					Status: errorStatus(errOpen),
-				},
-				root,
+				getSpan(getAttributes(10, 0, 0, 0), spantest.WithError(errOpen)),
+				openSpan(spantest.WithError(errOpen)),
+				spantest.Root(),
 			},
 		},
 		{
 			name:         "no parent span",
-			haveNoParent: true,
+			haveFactory:  openEntity,
+			haveSetup:    noSetup,
+			haveContext:  spantest.NoParentSpan,
+			assertEntity: gotEntity,
+			assertErr:    errtest.NoError(),
 		},
 		{
 			name:         "no parent span with root spans",
 			haveOpts:     []Option{WithTracingRootSpans()},
-			haveNoParent: true,
+			haveFactory:  openEntity,
+			haveSetup:    noSetup,
+			haveContext:  spantest.NoParentSpan,
+			assertEntity: gotEntity,
+			assertErr:    errtest.NoError(),
 			wantSpans: []record.Span{
-				{
-					Name:        spanGet,
-					SpanContext: sc(1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  getAttributes(10, 0, 0, 0, "new"),
-				},
-				{
-					Name:        spanOpen,
-					SpanContext: sc(2),
-					Parent:      sc(1),
-					StartTime:   t0,
-					EndTime:     t0,
-				},
+				spantest.Span(
+					spanGet,
+					spantest.SpanContext(1, 1),
+					getAttributes(10, 0, 0, 0),
+					sourceAttribute("new"),
+				),
+				spantest.Span(
+					spanOpen,
+					spantest.SpanContext(1, 2),
+					spantest.WithParent(spantest.SpanContext(1, 1)),
+				),
 			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var (
-				c      = tracingtest.NewCollector()
-				tracer = tracing.NewTracer(
-					tracing.WithCollector(c),
-					tracing.WithIDGenerator(tracingtest.NewIDGenerator()),
-					tracing.WithClock(tracingtest.NewClock(t0)),
-				)
-
-				ctx  = context.Background()
-				span = tracing.NoopSpan
-				held []*entity
-
+				r = spantest.NewRecorder()
 				p = NewPool(
-					func(context.Context) (*entity, error) {
-						if tt.haveFactoryErr != nil {
-							return nil, tt.haveFactoryErr
-						}
-
-						return &entity{isOpen: true, openErr: tt.haveOpenErr}, nil
-					},
-					append(tt.haveOpts, WithTracer(tracer))...,
+					tt.haveFactory,
+					append(tt.haveOpts, WithTracer(r.Tracer))...,
 				)
 			)
 
-			if tt.haveSetup != nil {
-				held = tt.haveSetup(t, p)
-			}
+			t.Cleanup(func() { assert.NoError(t, p.Close()) })
 
-			if !tt.haveNoParent {
-				ctx, span = tracer.Start(ctx, "root")
-			}
+			tt.haveSetup(t, p)
 
-			if tt.haveCanceled {
-				var cancel context.CancelFunc
-
-				ctx, cancel = context.WithCancel(ctx)
-				cancel()
-			}
+			ctx, span := tt.haveContext(r.Tracer)
 
 			e, err := p.Get(ctx)
 
 			span.End()
 
-			if err == nil {
-				held = append(held, e)
-			}
-
-			for _, e := range held {
-				require.NoError(t, p.Discard(e))
-			}
-
-			require.NoError(t, p.Close())
-
-			require.ErrorIs(t, err, tt.wantErr)
-			assert.Equal(t, tt.wantSpans, c.Spans())
+			tt.assertEntity(t, p, e)
+			tt.assertErr.Assert(t, err)
+			assert.Equal(t, tt.wantSpans, r.Spans())
 		})
 	}
 }
