@@ -7,16 +7,18 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/upfluence/errors"
-	"github.com/upfluence/tracing"
+	"github.com/upfluence/errors/errtest"
 	"github.com/upfluence/tracing/record"
 	"github.com/upfluence/tracing/tracingtest"
+
+	"github.com/upfluence/pkg/v2/internal/tracingutil/spantest"
 )
 
 var (
-	t0 = time.Date(2026, time.December, 10, 12, 0, 0, 0, time.UTC)
+	t1 = spantest.T0.Add(time.Millisecond)
+	t2 = t1.Add(time.Millisecond)
 
-	errGet    = errors.New("get failed")
-	opaqueErr = "*opaque.opaqueError"
+	errGet = errors.New("get failed")
 )
 
 type fakePool struct {
@@ -54,136 +56,93 @@ func (p *fakePool) Discard(v int) error {
 
 func (p *fakePool) Close() error { return nil }
 
-func newTracer(c *tracingtest.Collector, clk *tracingtest.Clock) tracing.Tracer {
-	return tracing.NewTracer(
-		tracing.WithCollector(c),
-		tracing.WithIDGenerator(tracingtest.NewIDGenerator()),
-		tracing.WithClock(clk),
-	)
-}
-
-func spanContext(span uint64) record.SpanContext {
-	return record.SpanContext{
-		TraceID:    tracingtest.TraceID(1),
-		SpanID:     tracingtest.SpanID(span),
-		TraceFlags: record.FlagsSampled,
-	}
-}
-
-func errorEvent(err error, typ string, at time.Time) record.Event {
-	return record.Event{
-		Name: "exception",
-		Time: at,
-		Attributes: []record.Attribute{
-			record.String("exception.message", err.Error()),
-			record.String("exception.type", typ),
-		},
-	}
-}
-
 func TestWrapPool(t *testing.T) {
-	var (
-		t1   = t0.Add(time.Millisecond)
-		root = record.Span{
-			Name:        "root",
-			SpanContext: spanContext(1),
-			StartTime:   t0,
-			EndTime:     t1,
-		}
-	)
-
 	for _, tt := range []struct {
 		name string
 
-		haveGetErr error
-		haveParent bool
-		haveOpts   []Option
+		haveOpts    []Option
+		haveContext spantest.ContextFunc
+		haveGetErr  error
 
-		wantErr   error
+		want      int
+		assertErr errtest.ErrorAssertion
 		wantSpans []record.Span
 	}{
 		{
-			name:       "get succeeds",
-			haveParent: true,
+			name: "get succeeds",
 			haveOpts: []Option{
 				WithAttributes(record.String("pool.name", "redis")),
 			},
+			haveContext: spantest.ParentSpan,
+			want:        42,
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				{
-					Name:        spanGet,
-					SpanContext: spanContext(2),
-					Parent:      spanContext(1),
-					StartTime:   t0,
-					EndTime:     t1,
-					Attributes: []record.Attribute{
-						record.String("pool.name", "redis"),
-					},
-				},
-				root,
+				spantest.Span(
+					spanGet,
+					spantest.SpanContext(1, 2),
+					spantest.WithParent(spantest.SpanContext(1, 1)),
+					spantest.WithTimes(spantest.T0, t1),
+					spantest.WithAttributes(record.String("pool.name", "redis")),
+				),
+				spantest.Root(spantest.WithTimes(spantest.T0, t1)),
 			},
 		},
 		{
-			name:       "get fails",
-			haveGetErr: errGet,
-			haveParent: true,
-			wantErr:    errGet,
+			name:        "get fails",
+			haveContext: spantest.ParentSpan,
+			haveGetErr:  errGet,
+			assertErr:   errtest.ErrorEqual(errGet),
 			wantSpans: []record.Span{
-				{
-					Name:        spanGet,
-					SpanContext: spanContext(2),
-					Parent:      spanContext(1),
-					StartTime:   t0,
-					EndTime:     t1,
-					Events:      []record.Event{errorEvent(errGet, opaqueErr, t1)},
-					Status: record.Status{
-						Code:        record.StatusError,
-						Description: "get failed",
-					},
-				},
-				root,
+				spantest.Span(
+					spanGet,
+					spantest.SpanContext(1, 2),
+					spantest.WithParent(spantest.SpanContext(1, 1)),
+					spantest.WithTimes(spantest.T0, t1),
+					spantest.WithError(errGet),
+				),
+				spantest.Root(spantest.WithTimes(spantest.T0, t1)),
 			},
 		},
 		{
-			name: "no parent span",
+			name:        "no parent span",
+			haveContext: spantest.NoParentSpan,
+			want:        42,
+			assertErr:   errtest.NoError(),
 		},
 		{
-			name:     "no parent span with root spans",
-			haveOpts: []Option{WithRootSpans()},
+			name:        "no parent span with root spans",
+			haveOpts:    []Option{WithRootSpans()},
+			haveContext: spantest.NoParentSpan,
+			want:        42,
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				{
-					Name:        spanGet,
-					SpanContext: spanContext(1),
-					StartTime:   t0,
-					EndTime:     t1,
-				},
+				spantest.Span(
+					spanGet,
+					spantest.SpanContext(1, 1),
+					spantest.WithTimes(spantest.T0, t1),
+				),
 			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var (
-				c      = tracingtest.NewCollector()
-				clk    = tracingtest.NewClock(t0)
-				tracer = newTracer(c, clk)
-				ctx    = context.Background()
-				span   = tracing.NoopSpan
+				r         = spantest.NewRecorder()
+				ctx, span = tt.haveContext(r.Tracer)
 
 				p = WrapPool(
-					&fakePool{clock: clk, getErr: tt.haveGetErr},
-					tracer,
+					&fakePool{clock: r.Clock, getErr: tt.haveGetErr},
+					r.Tracer,
 					tt.haveOpts...,
 				)
 			)
 
-			if tt.haveParent {
-				ctx, span = tracer.Start(ctx, "root")
-			}
-
-			_, err := p.Get(ctx)
+			v, err := p.Get(ctx)
 
 			span.End()
 
-			assert.Equal(t, tt.wantErr, err)
-			assert.Equal(t, tt.wantSpans, c.Spans())
+			tt.assertErr.Assert(t, err)
+			assert.Equal(t, tt.want, v)
+			assert.Equal(t, tt.wantSpans, r.Spans())
 		})
 	}
 }
