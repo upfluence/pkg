@@ -3,24 +3,19 @@ package tracing
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/upfluence/errors"
-	"github.com/upfluence/tracing"
+	"github.com/upfluence/errors/errtest"
 	"github.com/upfluence/tracing/record"
-	"github.com/upfluence/tracing/tracingtest"
 
 	"github.com/upfluence/pkg/v2/discovery/balancer"
 	"github.com/upfluence/pkg/v2/discovery/resolver/static"
+	"github.com/upfluence/pkg/v2/internal/tracingutil/spantest"
 )
 
-var (
-	t0 = time.Date(2026, time.December, 10, 12, 0, 0, 0, time.UTC)
-
-	root = testSpan("root", spanContext(1), record.SpanContext{})
-)
+const peerAddr = "10.0.0.1:80"
 
 type fakeBalancer struct {
 	openErr error
@@ -37,7 +32,7 @@ func (fb *fakeBalancer) Get(context.Context, balancer.GetOptions) (static.Peer, 
 		return "", nil, fb.getErr
 	}
 
-	return "10.0.0.1:80", func(error) {}, nil
+	return peerAddr, func(error) {}, nil
 }
 
 type fakeBuilder struct{}
@@ -46,60 +41,29 @@ func (fakeBuilder) Build(string) balancer.Balancer[static.Peer] {
 	return &fakeBalancer{}
 }
 
-func newTracer() (tracing.Tracer, *tracingtest.Collector) {
-	c := tracingtest.NewCollector()
-
-	return tracing.NewTracer(
-		tracing.WithCollector(c),
-		tracing.WithIDGenerator(tracingtest.NewIDGenerator()),
-		tracing.WithClock(tracingtest.NewClock(t0)),
-	), c
-}
-
-func spanContext(span uint64) record.SpanContext {
-	return record.SpanContext{
-		TraceID:    tracingtest.TraceID(1),
-		SpanID:     tracingtest.SpanID(span),
-		TraceFlags: record.FlagsSampled,
-	}
-}
-
-func testSpan(name string, sc, parent record.SpanContext, attrs ...record.Attribute) record.Span {
-	return record.Span{
-		Name:        name,
-		SpanContext: sc,
-		Parent:      parent,
-		StartTime:   t0,
-		EndTime:     t0,
-		Attributes:  attrs,
-	}
-}
-
-func withError(s record.Span, err error) record.Span {
-	s.Events = []record.Event{
-		{
-			Name: "exception",
-			Time: t0,
-			Attributes: []record.Attribute{
-				record.String("exception.message", err.Error()),
-				record.String("exception.type", "*opaque.opaqueError"),
-			},
-		},
-	}
-	s.Status = record.Status{Code: record.StatusError, Description: err.Error()}
-
-	return s
+func childSpan(name string, opts ...spantest.SpanOption) record.Span {
+	return spantest.Span(
+		name,
+		spantest.SpanContext(1, 2),
+		append(
+			[]spantest.SpanOption{spantest.WithParent(spantest.SpanContext(1, 1))},
+			opts...,
+		)...,
+	)
 }
 
 func TestWrapBalancerGet(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 
-		haveOpts     []Option
-		haveGet      balancer.GetOptions
-		haveErr      error
-		haveNoParent bool
+		haveOpts    []Option
+		haveContext spantest.ContextFunc
+		haveGet     balancer.GetOptions
+		haveGetErr  error
 
+		wantPeer  static.Peer
+		wantDone  bool
+		assertErr errtest.ErrorAssertion
 		wantSpans []record.Span
 	}{
 		{
@@ -107,76 +71,82 @@ func TestWrapBalancerGet(t *testing.T) {
 			haveOpts: []Option{
 				WithAttributes(record.String("service", "foo")),
 			},
+			haveContext: spantest.ParentSpan,
+			wantPeer:    peerAddr,
+			wantDone:    true,
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				testSpan(
+				childSpan(
 					spanGet,
-					spanContext(2),
-					spanContext(1),
-					record.String("service", "foo"),
-					record.Bool("balancer.no_wait", false),
-					record.String("balancer.peer", "10.0.0.1:80"),
-				),
-				root,
-			},
-		},
-		{
-			name:    "no peer available",
-			haveGet: balancer.GetOptions{NoWait: true},
-			haveErr: balancer.ErrNoPeerAvailable,
-			wantSpans: []record.Span{
-				withError(
-					testSpan(
-						spanGet,
-						spanContext(2),
-						spanContext(1),
-						record.Bool("balancer.no_wait", true),
+					spantest.WithAttributes(
+						record.String("service", "foo"),
+						record.Bool("balancer.no_wait", false),
+						record.String("balancer.peer", peerAddr),
 					),
-					balancer.ErrNoPeerAvailable,
 				),
-				root,
+				spantest.Root(),
 			},
 		},
 		{
-			name:         "no parent span",
-			haveNoParent: true,
+			name:        "no peer available",
+			haveContext: spantest.ParentSpan,
+			haveGet:     balancer.GetOptions{NoWait: true},
+			haveGetErr:  balancer.ErrNoPeerAvailable,
+			assertErr:   errtest.ErrorEqual(balancer.ErrNoPeerAvailable),
+			wantSpans: []record.Span{
+				childSpan(
+					spanGet,
+					spantest.WithAttributes(record.Bool("balancer.no_wait", true)),
+					spantest.WithError(balancer.ErrNoPeerAvailable),
+				),
+				spantest.Root(),
+			},
 		},
 		{
-			name:         "no parent span with root spans",
-			haveOpts:     []Option{WithRootSpans()},
-			haveNoParent: true,
+			name:        "no parent span",
+			haveContext: spantest.NoParentSpan,
+			wantPeer:    peerAddr,
+			wantDone:    true,
+			assertErr:   errtest.NoError(),
+		},
+		{
+			name:        "no parent span with root spans",
+			haveOpts:    []Option{WithRootSpans()},
+			haveContext: spantest.NoParentSpan,
+			wantPeer:    peerAddr,
+			wantDone:    true,
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				testSpan(
+				spantest.Span(
 					spanGet,
-					spanContext(1),
-					record.SpanContext{},
-					record.Bool("balancer.no_wait", false),
-					record.String("balancer.peer", "10.0.0.1:80"),
+					spantest.SpanContext(1, 1),
+					spantest.WithAttributes(
+						record.Bool("balancer.no_wait", false),
+						record.String("balancer.peer", peerAddr),
+					),
 				),
 			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var (
-				tracer, c = newTracer()
-				ctx       = context.Background()
-				span      = tracing.NoopSpan
+				r         = spantest.NewRecorder()
+				ctx, span = tt.haveContext(r.Tracer)
 				b         = WrapBalancer[static.Peer](
-					&fakeBalancer{getErr: tt.haveErr},
-					tracer,
+					&fakeBalancer{getErr: tt.haveGetErr},
+					r.Tracer,
 					tt.haveOpts...,
 				)
 			)
 
-			if !tt.haveNoParent {
-				ctx, span = tracer.Start(ctx, "root")
-			}
-
-			_, _, err := b.Get(ctx, tt.haveGet)
+			p, done, err := b.Get(ctx, tt.haveGet)
 
 			span.End()
 
-			require.ErrorIs(t, err, tt.haveErr)
-			assert.Equal(t, tt.wantSpans, c.Spans())
+			tt.assertErr.Assert(t, err)
+			assert.Equal(t, tt.wantPeer, p)
+			assert.Equal(t, tt.wantDone, done != nil)
+			assert.Equal(t, tt.wantSpans, r.Spans())
 		})
 	}
 }
@@ -187,77 +157,77 @@ func TestWrapBalancerOpen(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 
-		haveErr error
+		haveOpenErr error
 
+		assertErr errtest.ErrorAssertion
 		wantSpans []record.Span
 	}{
 		{
-			name: "opened",
-			wantSpans: []record.Span{
-				testSpan(spanOpen, spanContext(2), spanContext(1)),
-				root,
-			},
+			name:      "opened",
+			assertErr: errtest.NoError(),
+			wantSpans: []record.Span{childSpan(spanOpen), spantest.Root()},
 		},
 		{
-			name:    "open fails",
-			haveErr: errOpen,
+			name:        "open fails",
+			haveOpenErr: errOpen,
+			assertErr:   errtest.ErrorEqual(errOpen),
 			wantSpans: []record.Span{
-				withError(
-					testSpan(spanOpen, spanContext(2), spanContext(1)),
-					errOpen,
-				),
-				root,
+				childSpan(spanOpen, spantest.WithError(errOpen)),
+				spantest.Root(),
 			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			tracer, c := newTracer()
-			ctx, span := tracer.Start(context.Background(), "root")
+			var (
+				r         = spantest.NewRecorder()
+				ctx, span = spantest.ParentSpan(r.Tracer)
+			)
 
 			err := WrapBalancer[static.Peer](
-				&fakeBalancer{openErr: tt.haveErr},
-				tracer,
+				&fakeBalancer{openErr: tt.haveOpenErr},
+				r.Tracer,
 			).Open(ctx)
 
 			span.End()
 
-			require.ErrorIs(t, err, tt.haveErr)
-			assert.Equal(t, tt.wantSpans, c.Spans())
+			tt.assertErr.Assert(t, err)
+			assert.Equal(t, tt.wantSpans, r.Spans())
 		})
 	}
 }
 
 func TestWrapBuilder(t *testing.T) {
 	var (
-		tracer, c = newTracer()
+		r         = spantest.NewRecorder()
+		ctx, span = spantest.ParentSpan(r.Tracer)
 		b         = WrapBuilder[static.Peer](
 			fakeBuilder{},
-			tracer,
+			r.Tracer,
 			WithAttributes(record.String("service", "foo")),
 		)
 	)
 
-	ctx, span := tracer.Start(context.Background(), "root")
-
-	_, _, err := b.Build("bar").Get(ctx, balancer.GetOptions{})
+	p, done, err := b.Build("bar").Get(ctx, balancer.GetOptions{})
 
 	span.End()
 
 	require.NoError(t, err)
+	assert.Equal(t, static.Peer(peerAddr), p)
+	assert.NotNil(t, done)
 	assert.Equal(
 		t,
 		[]record.Span{
-			testSpan(
+			childSpan(
 				spanGet,
-				spanContext(2),
-				spanContext(1),
-				record.String("service", "foo"),
-				record.String("balancer.target", "bar"),
-				record.Bool("balancer.no_wait", false),
-				record.String("balancer.peer", "10.0.0.1:80"),
+				spantest.WithAttributes(
+					record.String("service", "foo"),
+					record.String("balancer.target", "bar"),
+					record.Bool("balancer.no_wait", false),
+					record.String("balancer.peer", peerAddr),
+				),
 			),
-			root,
+			spantest.Root(),
 		},
-		c.Spans(),
+		r.Spans(),
 	)
 }
