@@ -69,7 +69,10 @@ func TestWrapLimiter(t *testing.T) {
 		wantSpans []record.Span
 	}{
 		{
-			name:        "allowed",
+			name: "allowed",
+			haveOpts: []Option{
+				WithAttributes(record.String("limiter.name", "foo")),
+			},
 			haveContext: spantest.ParentSpan,
 			haveAllow:   limiter.AllowOptions{N: 2},
 			wantDone:    true,
@@ -80,31 +83,8 @@ func TestWrapLimiter(t *testing.T) {
 					spantest.SpanContext(1, 2),
 					spantest.WithParent(spantest.SpanContext(1, 1)),
 					spantest.WithAttributes(
-						record.Int("limiter.n", 2),
-						record.Bool("limiter.no_wait", false),
-						record.Bool("limiter.allowed", true),
-					),
-				),
-				spantest.Root(),
-			},
-		},
-		{
-			name: "allowed with attributes",
-			haveOpts: []Option{
-				WithAttributes(record.String("limiter.name", "foo")),
-			},
-			haveContext: spantest.ParentSpan,
-			haveAllow:   limiter.AllowOptions{N: 1},
-			wantDone:    true,
-			assertErr:   errtest.NoError(),
-			wantSpans: []record.Span{
-				spantest.Span(
-					spanAllow,
-					spantest.SpanContext(1, 2),
-					spantest.WithParent(spantest.SpanContext(1, 1)),
-					spantest.WithAttributes(
 						record.String("limiter.name", "foo"),
-						record.Int("limiter.n", 1),
+						record.Int("limiter.n", 2),
 						record.Bool("limiter.no_wait", false),
 						record.Bool("limiter.allowed", true),
 					),
