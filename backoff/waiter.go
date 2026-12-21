@@ -5,11 +5,21 @@ import (
 	"sync/atomic"
 
 	"github.com/upfluence/errors"
+	"github.com/upfluence/tracing"
+	"github.com/upfluence/tracing/record"
 
 	"github.com/upfluence/pkg/v2/timeutil"
 )
 
 var ErrCanceled = errors.New("backoff: strategy canceled")
+
+const (
+	eventWait     = "backoff.wait"
+	eventCanceled = "backoff.canceled"
+
+	attrAttempt = "backoff.attempt"
+	attrDelay   = "backoff.delay_ms"
+)
 
 type WaiterOption func(*Waiter)
 
@@ -36,6 +46,10 @@ func NewWaiter(s Strategy, opts ...WaiterOption) *Waiter {
 
 func (w *Waiter) Reset() { atomic.StoreInt32(&w.i, 0) }
 
+// Wait waits for the delay the strategy gives for the next attempt. When the
+// context carries a recording span, a backoff.wait event, with the attempt
+// and the delay, is added to it, or a backoff.canceled event when the
+// strategy gives up.
 func (w *Waiter) Wait(ctx context.Context) error {
 	i := atomic.AddInt32(&w.i, 1)
 
@@ -45,8 +59,22 @@ func (w *Waiter) Wait(ctx context.Context) error {
 		return err
 	}
 
+	span := tracing.SpanFromContext(ctx)
+
 	if d == Canceled {
+		if span.IsRecording() {
+			span.AddEvent(eventCanceled, record.Int(attrAttempt, int(i)))
+		}
+
 		return ErrCanceled
+	}
+
+	if span.IsRecording() {
+		span.AddEvent(
+			eventWait,
+			record.Int(attrAttempt, int(i)),
+			record.Int64(attrDelay, d.Milliseconds()),
+		)
 	}
 
 	t := w.c.Timer(d)

@@ -8,6 +8,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/upfluence/tracing/record"
+
+	"github.com/upfluence/pkg/v2/internal/tracingutil/spantest"
 )
 
 func TestSingleflightDedup(t *testing.T) {
@@ -153,4 +156,161 @@ func TestSingleflightStopOnClose(t *testing.T) {
 	wg.Wait()
 
 	assert.Equal(t, int32(0), atomic.LoadInt32(&ctr))
+}
+
+type ctxKey struct{}
+
+func TestSingleflightContextValues(t *testing.T) {
+	var sf Singleflight[any]
+
+	ok, v, err := sf.Do(
+		context.WithValue(context.Background(), ctxKey{}, "foo"),
+		func(ctx context.Context) (any, error) {
+			return ctx.Value(ctxKey{}), nil
+		},
+	)
+
+	assert.True(t, ok)
+	assert.Equal(t, "foo", v)
+	assert.NoError(t, err)
+	assert.NoError(t, sf.Close())
+}
+
+func TestSingleflightIgnoreCallerCancel(t *testing.T) {
+	var (
+		sf Singleflight[int32]
+
+		ctx, cancel = context.WithCancel(context.Background())
+		startedc    = make(chan struct{})
+		returnedc   = make(chan struct{})
+		resc        = make(chan error, 1)
+	)
+
+	go func() {
+		<-startedc
+		cancel()
+	}()
+
+	_, _, err := sf.Do(
+		ctx,
+		func(ctx context.Context) (int32, error) {
+			close(startedc)
+			<-returnedc
+
+			resc <- ctx.Err()
+
+			return 0, nil
+		},
+	)
+
+	assert.Equal(t, context.Canceled, err)
+
+	close(returnedc)
+
+	assert.NoError(t, <-resc)
+	assert.NoError(t, sf.Close())
+}
+
+func TestSingleflightJoinTracing(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+
+		haveLeaderContext spantest.ContextFunc
+
+		wantSpans []record.Span
+	}{
+		{
+			name:              "leader with a span",
+			haveLeaderContext: spantest.StartSpan("leader"),
+			wantSpans: []record.Span{
+				spantest.Span(
+					"follower",
+					spantest.SpanContext(2, 2),
+					spantest.WithEvents(
+						spantest.Event(
+							"singleflight.join",
+							record.String(
+								"singleflight.leader.trace_id",
+								"00000000000000000000000000000001",
+							),
+							record.String(
+								"singleflight.leader.span_id",
+								"0000000000000001",
+							),
+						),
+					),
+				),
+				spantest.Span("leader", spantest.SpanContext(1, 1)),
+			},
+		},
+		{
+			name:              "leader without a span",
+			haveLeaderContext: spantest.NoParentSpan,
+			wantSpans: []record.Span{
+				spantest.Span(
+					"follower",
+					spantest.SpanContext(1, 1),
+					spantest.WithEvents(spantest.Event("singleflight.join")),
+				),
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				r           = spantest.NewRecorder()
+				tr, joinedc = spantest.NotifyEvent(r.Tracer, "singleflight.join")
+
+				sf Singleflight[int]
+				wg sync.WaitGroup
+
+				startedc = make(chan struct{})
+				releasec = make(chan struct{})
+
+				leaderCtx, leaderSpan = tt.haveLeaderContext(r.Tracer)
+
+				oks [2]bool
+			)
+
+			t.Cleanup(func() { assert.NoError(t, sf.Close()) })
+
+			wg.Add(2)
+
+			go func() {
+				defer wg.Done()
+
+				oks[0], _, _ = sf.Do(
+					leaderCtx,
+					func(context.Context) (int, error) {
+						close(startedc)
+						<-releasec
+
+						return 1, nil
+					},
+				)
+			}()
+
+			<-startedc
+
+			followerCtx, followerSpan := spantest.StartSpan("follower")(tr)
+
+			go func() {
+				defer wg.Done()
+
+				oks[1], _, _ = sf.Do(
+					followerCtx,
+					func(context.Context) (int, error) { return 2, nil },
+				)
+			}()
+
+			<-joinedc
+			close(releasec)
+			wg.Wait()
+
+			followerSpan.End()
+			leaderSpan.End()
+
+			assert.Equal(t, [2]bool{true, false}, oks)
+			assert.Equal(t, tt.wantSpans, r.Spans())
+		})
+	}
 }

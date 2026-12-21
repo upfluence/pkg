@@ -4,6 +4,9 @@ import (
 	"context"
 	"time"
 
+	"github.com/upfluence/tracing"
+
+	"github.com/upfluence/pkg/v2/internal/tracingutil"
 	"github.com/upfluence/pkg/v2/lock"
 	"github.com/upfluence/pkg/v2/timeutil"
 )
@@ -12,6 +15,9 @@ var defaultExecutorOptions = executorOptions{
 	lockDuration:  30 * time.Second,
 	renewInterval: 10 * time.Second,
 	clock:         timeutil.Background(),
+
+	// An execution is a unit of work, traced even without a parent span.
+	tracing: tracingutil.Options{RootSpans: true},
 }
 
 type executorOptions struct {
@@ -22,6 +28,8 @@ type executorOptions struct {
 
 	noWait bool
 	op     lock.OpType
+
+	tracing tracingutil.Options
 }
 
 func (eos executorOptions) deadline() time.Time {
@@ -49,6 +57,17 @@ func WithRenewInterval(d time.Duration) ExecutorOption {
 
 func WithNoWait(w bool) ExecutorOption {
 	return func(eos *executorOptions) { eos.noWait = w }
+}
+
+// WithTracer creates a lock.execute span around each execution, covering
+// the acquisition of the lock, the task and the release. The task runs with
+// a context carrying the span. A lock.lost event is added when the lease is
+// lost while the task runs.
+//
+// A NoWait execution skipped because the lock is already acquired is not
+// flagged as an error, lock.acquired is false.
+func WithTracer(t tracing.Tracer) ExecutorOption {
+	return func(eos *executorOptions) { eos.tracing.Tracer = t }
 }
 
 type Executor struct {
