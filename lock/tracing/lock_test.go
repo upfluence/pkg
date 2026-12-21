@@ -7,275 +7,204 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/upfluence/tracing"
+	"github.com/upfluence/errors/errtest"
 	"github.com/upfluence/tracing/record"
-	"github.com/upfluence/tracing/tracingtest"
 
+	"github.com/upfluence/pkg/v2/internal/tracingutil/spantest"
 	"github.com/upfluence/pkg/v2/lock"
 	"github.com/upfluence/pkg/v2/lock/local"
 )
 
-var t0 = time.Date(2026, time.December, 10, 12, 0, 0, 0, time.UTC)
-
-func newTracer(c *tracingtest.Collector) tracing.Tracer {
-	return tracing.NewTracer(
-		tracing.WithCollector(c),
-		tracing.WithIDGenerator(tracingtest.NewIDGenerator()),
-		tracing.WithClock(tracingtest.NewClock(t0)),
+func acquireAttributes(op string, noWait, acquired bool) spantest.SpanOption {
+	return spantest.WithAttributes(
+		record.String("lock.name", "foo"),
+		record.String("lock.op", op),
+		record.Bool("lock.no_wait", noWait),
+		record.Bool("lock.acquired", acquired),
 	)
 }
 
-func spanContext(trace, span uint64) record.SpanContext {
-	return record.SpanContext{
-		TraceID:    tracingtest.TraceID(trace),
-		SpanID:     tracingtest.SpanID(span),
-		TraceFlags: record.FlagsSampled,
-	}
+func acquireSpan(opts ...spantest.SpanOption) record.Span {
+	return spantest.Span(
+		spanAcquire,
+		spantest.SpanContext(1, 2),
+		append(
+			[]spantest.SpanOption{spantest.WithParent(spantest.SpanContext(1, 1))},
+			opts...,
+		)...,
+	)
 }
 
-func errorEvent(err error, typ string) record.Event {
-	return record.Event{
-		Name: "exception",
-		Time: t0,
-		Attributes: []record.Attribute{
-			record.String("exception.message", err.Error()),
-			record.String("exception.type", typ),
-		},
-	}
+func noSetup(*testing.T, *local.LockManager) {}
+
+func holdLock(t *testing.T, lm *local.LockManager) {
+	le, err := lm.Lock("foo").Acquire(
+		context.Background(),
+		lock.AcquireOptions{Deadline: time.Now().Add(10 * time.Second)},
+	)
+
+	require.NoError(t, err)
+
+	t.Cleanup(func() { assert.NoError(t, le.Release(context.Background())) })
 }
 
-func errorStatus(err error) record.Status {
-	return record.Status{Code: record.StatusError, Description: err.Error()}
+func releaseLease(t *testing.T, le lock.Lease) {
+	require.NotNil(t, le)
+	assert.NoError(t, le.Release(context.Background()))
+}
+
+func noLease(t *testing.T, le lock.Lease) {
+	assert.Nil(t, le)
 }
 
 func TestAcquire(t *testing.T) {
-	var (
-		root = record.Span{
-			Name:        "root",
-			SpanContext: spanContext(1, 1),
-			StartTime:   t0,
-			EndTime:     t0,
-		}
-		acquireAttrs = func(op string, noWait, acquired bool) []record.Attribute {
-			return []record.Attribute{
-				record.String("lock.name", "foo"),
-				record.String("lock.op", op),
-				record.Bool("lock.no_wait", noWait),
-				record.Bool("lock.acquired", acquired),
-			}
-		}
-	)
-
 	for _, tt := range []struct {
 		name string
 
-		haveOpts     []Option
-		haveAcquire  lock.AcquireOptions
-		haveTTL      time.Duration
-		haveHeld     bool
-		haveCanceled bool
-		haveNoParent bool
+		haveOpts    []Option
+		haveSetup   func(*testing.T, *local.LockManager)
+		haveContext spantest.ContextFunc
+		haveAcquire lock.AcquireOptions
+		haveTTL     time.Duration
 
-		wantErr   error
-		wantSpans []record.Span
+		assertLease func(*testing.T, lock.Lease)
+		assertErr   errtest.ErrorAssertion
+		wantSpans   []record.Span
 	}{
 		{
-			name: "acquired",
+			name:        "acquired",
+			haveSetup:   noSetup,
+			haveContext: spantest.ParentSpan,
+			haveTTL:     10 * time.Second,
+			assertLease: releaseLease,
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				{
-					Name:        spanAcquire,
-					SpanContext: spanContext(1, 2),
-					Parent:      spanContext(1, 1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  acquireAttrs("write", false, true),
-				},
-				root,
+				acquireSpan(acquireAttributes("write", false, true)),
+				spantest.Root(),
 			},
 		},
 		{
-			name:        "read lock with attributes",
-			haveOpts:    []Option{WithAttributes(record.String("service", "foo"))},
+			name: "read lock with attributes",
+			haveOpts: []Option{
+				WithAttributes(record.String("service", "foo")),
+			},
+			haveSetup:   noSetup,
+			haveContext: spantest.ParentSpan,
 			haveAcquire: lock.AcquireOptions{Op: lock.Read},
+			haveTTL:     10 * time.Second,
+			assertLease: releaseLease,
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				{
-					Name:        spanAcquire,
-					SpanContext: spanContext(1, 2),
-					Parent:      spanContext(1, 1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes: append(
-						[]record.Attribute{record.String("service", "foo")},
-						acquireAttrs("read", false, true)...,
-					),
-				},
-				root,
+				acquireSpan(
+					spantest.WithAttributes(record.String("service", "foo")),
+					acquireAttributes("read", false, true),
+				),
+				spantest.Root(),
 			},
 		},
 		{
 			name:        "no wait, already acquired",
+			haveSetup:   holdLock,
+			haveContext: spantest.ParentSpan,
 			haveAcquire: lock.AcquireOptions{NoWait: true},
-			haveHeld:    true,
-			wantErr:     lock.ErrAlreadyAcquired,
+			haveTTL:     10 * time.Second,
+			assertLease: noLease,
+			assertErr:   errtest.ErrorEqual(lock.ErrAlreadyAcquired),
 			wantSpans: []record.Span{
-				{
-					Name:        spanAcquire,
-					SpanContext: spanContext(1, 2),
-					Parent:      spanContext(1, 1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  acquireAttrs("write", true, false),
-				},
-				root,
+				acquireSpan(acquireAttributes("write", true, false)),
+				spantest.Root(),
 			},
 		},
 		{
-			name:         "context canceled while waiting",
-			haveHeld:     true,
-			haveCanceled: true,
-			wantErr:      context.Canceled,
+			name:        "context canceled while waiting",
+			haveSetup:   holdLock,
+			haveContext: spantest.Canceled(spantest.ParentSpan),
+			haveTTL:     10 * time.Second,
+			assertLease: noLease,
+			assertErr:   errtest.ErrorEqual(context.Canceled),
 			wantSpans: []record.Span{
-				{
-					Name:        spanAcquire,
-					SpanContext: spanContext(1, 2),
-					Parent:      spanContext(1, 1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  acquireAttrs("write", false, false),
-					Events: []record.Event{
-						errorEvent(context.Canceled, "*errors.errorString"),
-					},
-					Status: errorStatus(context.Canceled),
-				},
-				root,
+				acquireSpan(
+					acquireAttributes("write", false, false),
+					spantest.WithError(context.Canceled),
+				),
+				spantest.Root(),
 			},
 		},
 		{
-			name:    "deadline in the past",
-			haveTTL: -time.Second,
-			wantErr: lock.ErrPastTime,
+			name:        "deadline in the past",
+			haveSetup:   noSetup,
+			haveContext: spantest.ParentSpan,
+			haveTTL:     -time.Second,
+			assertLease: noLease,
+			assertErr:   errtest.ErrorEqual(lock.ErrPastTime),
 			wantSpans: []record.Span{
-				{
-					Name:        spanAcquire,
-					SpanContext: spanContext(1, 2),
-					Parent:      spanContext(1, 1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  acquireAttrs("write", false, false),
-					Events: []record.Event{
-						errorEvent(lock.ErrPastTime, "*opaque.opaqueError"),
-					},
-					Status: errorStatus(lock.ErrPastTime),
-				},
-				root,
+				acquireSpan(
+					acquireAttributes("write", false, false),
+					spantest.WithError(lock.ErrPastTime),
+				),
+				spantest.Root(),
 			},
 		},
 		{
-			name:         "no parent span",
-			haveNoParent: true,
+			name:        "no parent span",
+			haveSetup:   noSetup,
+			haveContext: spantest.NoParentSpan,
+			haveTTL:     10 * time.Second,
+			assertLease: releaseLease,
+			assertErr:   errtest.NoError(),
 		},
 		{
-			name:         "no parent span with root spans",
-			haveOpts:     []Option{WithRootSpans()},
-			haveNoParent: true,
+			name:        "no parent span with root spans",
+			haveOpts:    []Option{WithRootSpans()},
+			haveSetup:   noSetup,
+			haveContext: spantest.NoParentSpan,
+			haveTTL:     10 * time.Second,
+			assertLease: releaseLease,
+			assertErr:   errtest.NoError(),
 			wantSpans: []record.Span{
-				{
-					Name:        spanAcquire,
-					SpanContext: spanContext(1, 1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  acquireAttrs("write", false, true),
-				},
-				{
-					Name:        spanRelease,
-					SpanContext: spanContext(2, 2),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes: []record.Attribute{
-						record.String("lock.name", "foo"),
-					},
-				},
+				spantest.Span(
+					spanAcquire,
+					spantest.SpanContext(1, 1),
+					acquireAttributes("write", false, true),
+				),
+				spantest.Span(
+					spanRelease,
+					spantest.SpanContext(2, 2),
+					spantest.WithAttributes(record.String("lock.name", "foo")),
+				),
 			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var (
-				c      = tracingtest.NewCollector()
-				tracer = newTracer(c)
-				lm     = &local.LockManager{}
-				ctx    = context.Background()
-				span   = tracing.NoopSpan
-				ttl    = 10 * time.Second
+				r  = spantest.NewRecorder()
+				lm = &local.LockManager{}
 			)
 
-			if tt.haveTTL != 0 {
-				ttl = tt.haveTTL
-			}
+			tt.haveSetup(t, lm)
 
-			if tt.haveHeld {
-				le, err := lm.Lock("foo").Acquire(
-					ctx,
-					lock.AcquireOptions{Deadline: time.Now().Add(10 * time.Second)},
-				)
-
-				require.NoError(t, err)
-
-				defer le.Release(ctx) //nolint:errcheck
-			}
-
-			if !tt.haveNoParent {
-				ctx, span = tracer.Start(ctx, "root")
-			}
-
-			if tt.haveCanceled {
-				var cancel context.CancelFunc
-
-				ctx, cancel = context.WithCancel(ctx)
-				cancel()
-			}
+			ctx, span := tt.haveContext(r.Tracer)
 
 			opts := tt.haveAcquire
-			opts.Deadline = time.Now().Add(ttl)
+			opts.Deadline = time.Now().Add(tt.haveTTL)
 
-			le, err := WrapLockManager(lm, tracer, tt.haveOpts...).
+			le, err := WrapLockManager(lm, r.Tracer, tt.haveOpts...).
 				Lock("foo").
 				Acquire(ctx, opts)
 
 			span.End()
 
-			require.ErrorIs(t, err, tt.wantErr)
-
-			if err == nil {
-				require.NoError(t, le.Release(context.Background()))
-			}
-
-			assert.Equal(t, tt.wantSpans, c.Spans())
+			tt.assertLease(t, le)
+			tt.assertErr.Assert(t, err)
+			assert.Equal(t, tt.wantSpans, r.Spans())
 		})
 	}
 }
 
 func TestLease(t *testing.T) {
 	var (
-		nameAttrs = []record.Attribute{record.String("lock.name", "foo")}
-		root      = record.Span{
-			Name:        "root",
-			SpanContext: spanContext(1, 1),
-			StartTime:   t0,
-			EndTime:     t0,
-		}
-		acquire = record.Span{
-			Name:        spanAcquire,
-			SpanContext: spanContext(1, 2),
-			Parent:      spanContext(1, 1),
-			StartTime:   t0,
-			EndTime:     t0,
-			Attributes: []record.Attribute{
-				record.String("lock.name", "foo"),
-				record.String("lock.op", "write"),
-				record.Bool("lock.no_wait", false),
-				record.Bool("lock.acquired", true),
-			},
-		}
+		nameAttributes = spantest.WithAttributes(record.String("lock.name", "foo"))
+		acquire        = acquireSpan(acquireAttributes("write", false, true))
 	)
 
 	for _, tt := range []struct {
@@ -283,7 +212,7 @@ func TestLease(t *testing.T) {
 
 		haveFn func(context.Context, lock.Lease) error
 
-		wantErr   error
+		assertErr errtest.ErrorAssertion
 		wantSpans []record.Span
 	}{
 		{
@@ -291,17 +220,16 @@ func TestLease(t *testing.T) {
 			haveFn: func(ctx context.Context, le lock.Lease) error {
 				return le.Release(ctx)
 			},
+			assertErr: errtest.NoError(),
 			wantSpans: []record.Span{
 				acquire,
-				{
-					Name:        spanRelease,
-					SpanContext: spanContext(1, 3),
-					Parent:      spanContext(1, 1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  nameAttrs,
-				},
-				root,
+				spantest.Span(
+					spanRelease,
+					spantest.SpanContext(1, 3),
+					spantest.WithParent(spantest.SpanContext(1, 1)),
+					nameAttributes,
+				),
+				spantest.Root(),
 			},
 		},
 		{
@@ -309,17 +237,16 @@ func TestLease(t *testing.T) {
 			haveFn: func(ctx context.Context, le lock.Lease) error {
 				return le.KeepAlive(ctx, time.Now().Add(time.Minute))
 			},
+			assertErr: errtest.NoError(),
 			wantSpans: []record.Span{
 				acquire,
-				{
-					Name:        spanKeepAlive,
-					SpanContext: spanContext(1, 3),
-					Parent:      spanContext(1, 1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  nameAttrs,
-				},
-				root,
+				spantest.Span(
+					spanKeepAlive,
+					spantest.SpanContext(1, 3),
+					spantest.WithParent(spantest.SpanContext(1, 1)),
+					nameAttributes,
+				),
+				spantest.Root(),
 			},
 		},
 		{
@@ -327,33 +254,26 @@ func TestLease(t *testing.T) {
 			haveFn: func(ctx context.Context, le lock.Lease) error {
 				return le.KeepAlive(ctx, time.Now().Add(-time.Second))
 			},
-			wantErr: lock.ErrPastTime,
+			assertErr: errtest.ErrorEqual(lock.ErrPastTime),
 			wantSpans: []record.Span{
 				acquire,
-				{
-					Name:        spanKeepAlive,
-					SpanContext: spanContext(1, 3),
-					Parent:      spanContext(1, 1),
-					StartTime:   t0,
-					EndTime:     t0,
-					Attributes:  nameAttrs,
-					Events: []record.Event{
-						errorEvent(lock.ErrPastTime, "*opaque.opaqueError"),
-					},
-					Status: errorStatus(lock.ErrPastTime),
-				},
-				root,
+				spantest.Span(
+					spanKeepAlive,
+					spantest.SpanContext(1, 3),
+					spantest.WithParent(spantest.SpanContext(1, 1)),
+					nameAttributes,
+					spantest.WithError(lock.ErrPastTime),
+				),
+				spantest.Root(),
 			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var (
-				c      = tracingtest.NewCollector()
-				tracer = newTracer(c)
-				lm     = WrapLockManager(&local.LockManager{}, tracer)
+				r         = spantest.NewRecorder()
+				lm        = WrapLockManager(&local.LockManager{}, r.Tracer)
+				ctx, span = spantest.ParentSpan(r.Tracer)
 			)
-
-			ctx, span := tracer.Start(context.Background(), "root")
 
 			le, err := lm.Lock("foo").Acquire(
 				ctx,
@@ -362,13 +282,14 @@ func TestLease(t *testing.T) {
 
 			require.NoError(t, err)
 
+			t.Cleanup(func() { le.Release(context.Background()) }) //nolint:errcheck
+
 			err = tt.haveFn(ctx, le)
 
 			span.End()
-			le.Release(context.Background()) //nolint:errcheck
 
-			require.ErrorIs(t, err, tt.wantErr)
-			assert.Equal(t, tt.wantSpans, c.Spans())
+			tt.assertErr.Assert(t, err)
+			assert.Equal(t, tt.wantSpans, r.Spans())
 		})
 	}
 }
