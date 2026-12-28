@@ -8,9 +8,12 @@ import (
 	"time"
 
 	"github.com/upfluence/errors"
+	"github.com/upfluence/tracing"
+	"github.com/upfluence/tracing/record"
 
 	"github.com/upfluence/pkg/v2/cache/policy"
 	"github.com/upfluence/pkg/v2/closer"
+	"github.com/upfluence/pkg/v2/internal/tracingutil"
 )
 
 var (
@@ -18,6 +21,21 @@ var (
 	ErrClosed      = errors.New("iopool: the pool is closed")
 
 	errEmpty = errors.New("pool empty")
+)
+
+const (
+	spanGet  = "pool.get"
+	spanOpen = "pool.open"
+
+	attrSource     = "pool.get.source"
+	attrStale      = "pool.get.stale"
+	attrSize       = "pool.size"
+	attrIdle       = "pool.idle"
+	attrCheckedOut = "pool.checked_out"
+
+	sourceIdle = "idle"
+	sourceWait = "wait"
+	sourceNew  = "new"
 )
 
 type Factory[E Entity] func(context.Context) (E, error)
@@ -35,6 +53,11 @@ type entityWrapper[E Entity] struct {
 	n uint64
 
 	closed bool
+}
+
+type getInfo struct {
+	source string
+	stale  int
 }
 
 type Pool[E Entity] struct {
@@ -58,6 +81,8 @@ type Pool[E Entity] struct {
 	ep      policy.EvictionPolicy[uint64]
 	cnt     uint64
 	metrics metrics
+
+	tracing tracingutil.Options
 }
 
 func NewPool[E Entity](f Factory[E], opts ...Option) *Pool[E] {
@@ -73,6 +98,7 @@ func NewPool[E Entity](f Factory[E], opts ...Option) *Pool[E] {
 		checkout:   make(map[uint64]*entityWrapper[E]),
 		checkin:    make(map[uint64]*entityWrapper[E]),
 		ep:         o.evictionPolicy(),
+		tracing:    o.Options,
 	}
 
 	p.metrics = newMetrics(o.scope())
@@ -139,7 +165,19 @@ func (p *Pool[E]) markOut(ew *entityWrapper[E]) {
 	p.mu.Unlock()
 }
 
-func (p *Pool[E]) getNoWait() (E, error) {
+func (p *Pool[E]) setStateAttributes(span tracing.Span) {
+	p.mu.Lock()
+	checkedOut := len(p.checkout)
+	p.mu.Unlock()
+
+	span.SetAttributes(
+		record.Int(attrSize, p.size),
+		record.Int(attrIdle, len(p.poolc)),
+		record.Int(attrCheckedOut, checkedOut),
+	)
+}
+
+func (p *Pool[E]) getNoWait(gi *getInfo) (E, error) {
 	var zero E
 
 	for {
@@ -150,8 +188,12 @@ func (p *Pool[E]) getNoWait() (E, error) {
 			}
 
 			if p.checkoutWrapper(ew) {
+				gi.source = sourceIdle
+
 				return ew.e, nil
 			}
+
+			gi.stale++
 		default:
 			return zero, errEmpty
 		}
@@ -159,6 +201,30 @@ func (p *Pool[E]) getNoWait() (E, error) {
 }
 
 func (p *Pool[E]) Get(ctx context.Context) (E, error) {
+	var gi getInfo
+
+	ctx, span := p.tracing.StartSpan(ctx, spanGet)
+
+	if span.IsRecording() {
+		p.setStateAttributes(span)
+	}
+
+	e, err := p.get(ctx, &gi)
+
+	if span.IsRecording() {
+		span.SetAttributes(record.Int(attrStale, gi.stale))
+
+		if gi.source != "" {
+			span.SetAttributes(record.String(attrSource, gi.source))
+		}
+	}
+
+	tracingutil.EndSpan(span, err)
+
+	return e, err
+}
+
+func (p *Pool[E]) get(ctx context.Context, gi *getInfo) (E, error) {
 	var zero E
 
 	p.metrics.get.Inc()
@@ -167,7 +233,7 @@ func (p *Pool[E]) Get(ctx context.Context) (E, error) {
 		return zero, ErrClosed
 	}
 
-	e, err := p.getNoWait()
+	e, err := p.getNoWait(gi)
 
 	if err != errEmpty {
 		return e, err
@@ -191,9 +257,12 @@ func (p *Pool[E]) Get(ctx context.Context) (E, error) {
 			}
 
 			if p.checkoutWrapper(ew) {
+				gi.source = sourceWait
 				checkout()
 				return ew.e, nil
 			}
+
+			gi.stale++
 		case _, ok := <-p.createc:
 			if !ok {
 				return zero, ErrClosed
@@ -210,6 +279,7 @@ func (p *Pool[E]) Get(ctx context.Context) (E, error) {
 				return zero, err
 			}
 
+			gi.source = sourceNew
 			p.markOut(ew)
 			checkout()
 
@@ -254,13 +324,13 @@ func (p *Pool[E]) checkoutWrapper(ew *entityWrapper[E]) bool {
 }
 
 func (p *Pool[E]) dial(ctx context.Context) (*entityWrapper[E], error) {
-	e, err := p.factory(ctx)
+	ctx, span := p.tracing.StartSpan(ctx, spanOpen)
+
+	e, err := p.open(ctx)
+
+	tracingutil.EndSpan(span, err)
 
 	if err != nil {
-		return nil, err
-	}
-
-	if err := e.Open(ctx); err != nil {
 		return nil, err
 	}
 
@@ -268,6 +338,20 @@ func (p *Pool[E]) dial(ctx context.Context) (*entityWrapper[E], error) {
 		e: e,
 		n: atomic.AddUint64(&p.cnt, 1),
 	}, nil
+}
+
+func (p *Pool[E]) open(ctx context.Context) (E, error) {
+	e, err := p.factory(ctx)
+
+	if err != nil {
+		return e, err
+	}
+
+	if err := e.Open(ctx); err != nil {
+		return e, err //nolint:wrapcheck
+	}
+
+	return e, nil
 }
 
 func (p *Pool[E]) requeue(ew *entityWrapper[E]) error {

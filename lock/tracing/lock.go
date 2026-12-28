@@ -1,0 +1,137 @@
+// Package tracing traces the use of a lock.LockManager with
+// upfluence/tracing.
+//
+// Import it with an alias, e.g. locktracing, since its name is the same as
+// the one of github.com/upfluence/tracing.
+package tracing
+
+import (
+	"context"
+	"time"
+
+	"github.com/upfluence/errors"
+	"github.com/upfluence/tracing"
+	"github.com/upfluence/tracing/record"
+
+	"github.com/upfluence/pkg/v2/internal/tracingutil"
+	"github.com/upfluence/pkg/v2/lock"
+)
+
+const (
+	spanAcquire   = "lock.acquire"
+	spanRelease   = "lock.release"
+	spanKeepAlive = "lock.keep_alive"
+
+	attrName     = "lock.name"
+	attrOp       = "lock.op"
+	attrNoWait   = "lock.no_wait"
+	attrAcquired = "lock.acquired"
+)
+
+type options struct {
+	tracingutil.Options
+}
+
+// Option configures WrapLockManager.
+type Option func(*options)
+
+// WithAttributes adds attributes to every span.
+func WithAttributes(attrs ...record.Attribute) Option {
+	return func(o *options) { o.Attributes = append(o.Attributes, attrs...) }
+}
+
+// WithRootSpans makes the spans be created even when the context carries no
+// parent span. By default those calls are not traced, so that background
+// work does not create a single span trace per call.
+func WithRootSpans() Option {
+	return func(o *options) { o.RootSpans = true }
+}
+
+type lockManager struct {
+	lm      lock.LockManager
+	tracing *tracingutil.Options
+}
+
+// WrapLockManager returns a lock manager whose locks create a lock.acquire
+// span on Acquire, and whose leases create a lock.release span on Release
+// and a lock.keep_alive span on KeepAlive.
+//
+// A NoWait Acquire failing with lock.ErrAlreadyAcquired is an expected
+// outcome: the span is not flagged as an error, lock.acquired is false.
+func WrapLockManager(lm lock.LockManager, t tracing.Tracer, opts ...Option) lock.LockManager {
+	var o = options{Options: tracingutil.Options{Tracer: t}}
+
+	for _, opt := range opts {
+		opt(&o)
+	}
+
+	return &lockManager{lm: lm, tracing: &o.Options}
+}
+
+func (lm *lockManager) Lock(n string) lock.Lock {
+	return &tracedLock{Lock: lm.lm.Lock(n), name: n, tracing: lm.tracing}
+}
+
+type tracedLock struct {
+	lock.Lock
+
+	name    string
+	tracing *tracingutil.Options
+}
+
+func (l *tracedLock) String() string { return l.name }
+
+func (l *tracedLock) Acquire(ctx context.Context, opts lock.AcquireOptions) (lock.Lease, error) {
+	ctx, span := l.tracing.StartSpan(
+		ctx,
+		spanAcquire,
+		record.String(attrName, l.name),
+		record.Stringer(attrOp, opts.Op),
+		record.Bool(attrNoWait, opts.NoWait),
+	)
+
+	le, err := l.Lock.Acquire(ctx, opts)
+
+	span.SetAttributes(record.Bool(attrAcquired, err == nil))
+
+	spanErr := err
+
+	if opts.NoWait && errors.Is(err, lock.ErrAlreadyAcquired) {
+		spanErr = nil
+	}
+
+	tracingutil.EndSpan(span, spanErr)
+
+	if err != nil {
+		return nil, err //nolint:wrapcheck
+	}
+
+	return &lease{Lease: le, name: l.name, tracing: l.tracing}, nil
+}
+
+type lease struct {
+	lock.Lease
+
+	name    string
+	tracing *tracingutil.Options
+}
+
+func (l *lease) Release(ctx context.Context) error {
+	ctx, span := l.tracing.StartSpan(ctx, spanRelease, record.String(attrName, l.name))
+
+	err := l.Lease.Release(ctx)
+
+	tracingutil.EndSpan(span, err)
+
+	return err //nolint:wrapcheck
+}
+
+func (l *lease) KeepAlive(ctx context.Context, deadline time.Time) error {
+	ctx, span := l.tracing.StartSpan(ctx, spanKeepAlive, record.String(attrName, l.name))
+
+	err := l.Lease.KeepAlive(ctx, deadline)
+
+	tracingutil.EndSpan(span, err)
+
+	return err //nolint:wrapcheck
+}

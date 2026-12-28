@@ -4,9 +4,11 @@ import (
 	"time"
 
 	"github.com/upfluence/stats"
+	"github.com/upfluence/tracing"
 
 	"github.com/upfluence/pkg/v2/cache/policy"
 	ptime "github.com/upfluence/pkg/v2/cache/policy/time"
+	"github.com/upfluence/pkg/v2/internal/tracingutil"
 )
 
 var defaultOptions = &options{
@@ -24,6 +26,8 @@ type options struct {
 
 	sc   stats.Scope
 	scfn func(stats.Scope) stats.Scope
+
+	tracingutil.Options
 }
 
 func newOptions(opts ...Option) *options {
@@ -63,6 +67,25 @@ func WithStandardizedMetrics(n string) Option {
 			)
 		}
 	}
+}
+
+// WithTracer traces Get with a pool.get span, and the creation of new
+// entities with a pool.open child span. The pool.get span tells where the
+// entity came from (pool.get.source: idle, wait or new), how many stale
+// entities were dropped on the way (pool.get.stale) and the state of the
+// pool when Get was called.
+//
+// The spans are only created when the context carries a parent span, see
+// WithTracingRootSpans.
+func WithTracer(t tracing.Tracer) Option {
+	return func(o *options) { o.Tracer = t }
+}
+
+// WithTracingRootSpans makes the pool create spans even when the context
+// carries no parent span. By default those calls are not traced, so that
+// background work does not create a trace per Get.
+func WithTracingRootSpans() Option {
+	return func(o *options) { o.RootSpans = true }
 }
 
 func WithMaxIdle(s int) Option {

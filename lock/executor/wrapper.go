@@ -3,10 +3,24 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
+	"github.com/upfluence/tracing"
+	"github.com/upfluence/tracing/record"
+
+	"github.com/upfluence/pkg/v2/internal/tracingutil"
 	"github.com/upfluence/pkg/v2/lock"
 	"github.com/upfluence/pkg/v2/log"
+)
+
+const (
+	spanExecute = "lock.execute"
+
+	attrName     = "lock.name"
+	attrAcquired = "lock.acquired"
+
+	eventLost = "lock.lost"
 )
 
 type TaskWrapper struct {
@@ -26,15 +40,40 @@ func NewTaskWrapper(l lock.Lock, opts ...ExecutorOption) *TaskWrapper {
 }
 
 func (tw *TaskWrapper) Execute(ctx context.Context, t Task) error {
+	var attrs []record.Attribute
+
+	if s, ok := tw.l.(fmt.Stringer); ok {
+		attrs = append(attrs, record.Stringer(attrName, s))
+	}
+
+	ctx, span := tw.tracing.StartSpan(ctx, spanExecute, attrs...)
+
+	acquired, err := tw.execute(ctx, span, t)
+
+	span.SetAttributes(record.Bool(attrAcquired, acquired))
+
+	spanErr := err
+
+	if !acquired && tw.noWait && errors.Is(err, lock.ErrAlreadyAcquired) {
+		spanErr = nil
+	}
+
+	tracingutil.EndSpan(span, spanErr)
+
+	return err
+}
+
+func (tw *TaskWrapper) execute(ctx context.Context, span tracing.Span, t Task) (bool, error) {
 	var (
 		wg sync.WaitGroup
 
 		log     = log.WithContext(ctx).WithField(log.Field("lock", tw.l))
 		le, err = tw.l.Acquire(ctx, tw.acquireOptions())
+		lost    = sync.OnceFunc(func() { span.AddEvent(eventLost) })
 	)
 
 	if err != nil {
-		return err
+		return false, err //nolint:wrapcheck
 	}
 
 	cctx, cancel := context.WithCancel(ctx)
@@ -44,6 +83,7 @@ func (tw *TaskWrapper) Execute(ctx context.Context, t Task) error {
 	go func() {
 		select {
 		case <-le.Done():
+			lost()
 			cancel()
 		case <-cctx.Done():
 		}
@@ -65,9 +105,10 @@ func (tw *TaskWrapper) Execute(ctx context.Context, t Task) error {
 				kerr := le.KeepAlive(ctx, tw.deadline())
 
 				switch {
-				case kerr == nil || isContextError(err):
+				case kerr == nil || isContextError(kerr):
 				case errors.Is(kerr, lock.ErrLeaseNotFound):
 					if cctx.Err() == nil {
+						lost()
 						log.WithError(kerr).Error("lost lease")
 					}
 
@@ -92,7 +133,7 @@ func (tw *TaskWrapper) Execute(ctx context.Context, t Task) error {
 		log.WithError(rerr).Error("cant release lock")
 	}
 
-	return err
+	return true, err
 }
 
 func isContextError(err error) bool {
